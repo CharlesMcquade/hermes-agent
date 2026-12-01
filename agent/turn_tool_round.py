@@ -184,6 +184,19 @@ def run_tool_round(
         failed = True
         return _verdict("break")
 
+    if agent._tool_guardrail_halt_decision is not None and agent._tool_guardrails.try_auto_recover(
+        agent._tool_guardrail_halt_decision
+    ):
+        # Self-heal (fork overlay): the model already received the halt guidance in its tool result;
+        # give it a fresh loop budget instead of ending the turn and waiting for a human "continue".
+        _recovered = agent._tool_guardrail_halt_decision
+        agent._tool_guardrail_halt_decision = None
+        agent._emit_diagnostic_status(
+            f"↻ Tool guardrail tripped on {_recovered.tool_name} ({_recovered.code}); "
+            f"auto-recovering ({agent._tool_guardrails.auto_recoveries}/"
+            f"{agent._tool_guardrails.config.auto_recover_halts})"
+        )
+
     if agent._tool_guardrail_halt_decision is not None:
         decision = agent._tool_guardrail_halt_decision
         _turn_exit_reason = "guardrail_halt"

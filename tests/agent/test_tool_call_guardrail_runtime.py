@@ -510,3 +510,78 @@ def test_guardrail_halt_emits_final_response_through_stream_delta_callback():
     assert halt_text in text_deltas, (
         f"halt message was never streamed; callback only saw {deltas!r}"
     )
+
+
+
+def _looping_responses(n: int, args: dict) -> list:
+    return [
+        _mock_response(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[_mock_tool_call("web_search", json.dumps(args), f"c{i}")],
+        )
+        for i in range(1, n + 1)
+    ]
+
+
+def _run_looping(agent: AIAgent, responses: list, handler):
+    agent.client.chat.completions.create.side_effect = responses
+    agent._disable_streaming = True
+    statuses: list = []
+    with (
+        patch("model_tools.handle_function_call", side_effect=handler) as mock_hfc,
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+        patch.object(agent, "_emit_diagnostic_status", side_effect=statuses.append),
+    ):
+        result = agent.run_conversation("search repeatedly")
+    return result, mock_hfc, statuses
+
+
+def test_guardrail_halt_self_heals_once_then_turn_continues_to_success():
+    """Fork overlay: the first loop halt is absorbed (the automatic equivalent of a user
+    "continue"); a model that changes approach afterwards finishes the turn normally."""
+    agent = _make_agent("web_search", max_iterations=12, config=_hard_stop_config())
+    responses = _looping_responses(3, {"query": "same"})  # 2 failures, 3rd call blocked
+    responses.append(_mock_response(
+        content="", finish_reason="tool_calls",
+        tool_calls=[_mock_tool_call("web_search", json.dumps({"query": "different"}), "c9")],
+    ))
+    responses.append(_mock_response(content="done", finish_reason="stop", tool_calls=None))
+
+    def handler(name, args, *a, **k):
+        return json.dumps({"ok": True}) if args.get("query") == "different" else json.dumps({"error": "boom"})
+
+    result, mock_hfc, statuses = _run_looping(agent, responses, handler)
+
+    assert result["turn_exit_reason"].startswith("text_response")
+    assert result["final_response"] == "done"
+    assert "guardrail" not in result
+    assert mock_hfc.call_count == 3  # the blocked replay never executed
+    assert any("auto-recovering (1/1)" in s for s in statuses)
+    tool_contents = [m["content"] for m in result["messages"] if m.get("role") == "tool"]
+    assert any("repeated_exact_failure_block" in c for c in tool_contents)  # model saw the guidance
+
+
+def test_guardrail_halt_is_final_after_recovery_budget_is_spent():
+    agent = _make_agent("web_search", max_iterations=20, config=_hard_stop_config())
+    result, mock_hfc, statuses = _run_looping(
+        agent, _looping_responses(12, {"query": "same"}), lambda *a, **k: json.dumps({"error": "boom"}),
+    )
+
+    assert result["turn_exit_reason"] == "guardrail_halt"
+    assert "without making progress" in result["final_response"]
+    assert sum("auto-recovering" in s for s in statuses) == 1
+    assert mock_hfc.call_count == 4  # 2 failures, block, recover, 2 failures, block
+
+
+def test_guardrail_auto_recover_zero_restores_immediate_halt():
+    agent = _make_agent("web_search", max_iterations=12, config=_hard_stop_config(auto_recover_halts=0))
+    result, mock_hfc, statuses = _run_looping(
+        agent, _looping_responses(8, {"query": "same"}), lambda *a, **k: json.dumps({"error": "boom"}),
+    )
+
+    assert result["turn_exit_reason"] == "guardrail_halt"
+    assert mock_hfc.call_count == 2
+    assert not any("auto-recovering" in s for s in statuses)

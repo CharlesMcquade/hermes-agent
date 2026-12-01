@@ -506,3 +506,57 @@ def test_rate_limited_retry_is_not_a_replay_but_stays_bounded(result, throttled,
             break
     else:
         raise AssertionError("a permanently failing endpoint must still halt or block")
+
+
+# --- fork overlay: WebUI is attended; loop halts self-heal once per turn -----------------------
+
+
+def test_webui_platform_is_attended_and_keeps_warning_only_default():
+    """A live WebUI chat must not inherit the unattended gateway/cron hard-stop default."""
+    assert ToolCallGuardrailConfig.from_mapping({}, platform="webui").hard_stop_enabled is False
+    assert ToolCallGuardrailConfig.from_mapping({}, platform="telegram").hard_stop_enabled is True
+
+
+def test_auto_recover_halts_config_default_override_and_disable():
+    assert ToolCallGuardrailConfig.from_mapping({}).auto_recover_halts == 1
+    assert ToolCallGuardrailConfig.from_mapping({"auto_recover_halts": 3}).auto_recover_halts == 3
+    assert ToolCallGuardrailConfig.from_mapping({"auto_recover_halts": 0}).auto_recover_halts == 0
+    assert ToolCallGuardrailConfig.from_mapping({"auto_recover_halts": "junk"}).auto_recover_halts == 1
+
+
+def _block_after_failures(controller, args, failures=2):
+    for _ in range(failures):
+        controller.after_call("web_search", args, '{"error":"boom"}', failed=True)
+    return controller.before_call("web_search", args)
+
+
+def test_try_auto_recover_resets_loop_counters_once_per_turn():
+    cfg = ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2, auto_recover_halts=1)
+    controller = ToolCallGuardrailController(cfg)
+    args = {"query": "same"}
+
+    first = _block_after_failures(controller, args)
+    assert first.action == "block"
+    assert controller.try_auto_recover(first) is True
+    assert controller.halt_decision is None
+    assert controller.before_call("web_search", args).action == "allow"  # fresh budget
+
+    second = _block_after_failures(controller, args)
+    assert second.action == "block"
+    assert controller.try_auto_recover(second) is False  # budget spent: the halt is final
+
+    controller.reset_for_turn()
+    third = _block_after_failures(controller, args)
+    assert controller.try_auto_recover(third) is True  # a new turn gets a new recovery
+
+
+def test_try_auto_recover_disabled_and_never_absorbs_runaway_caps():
+    disabled = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2, auto_recover_halts=0)
+    )
+    assert disabled.try_auto_recover(_block_after_failures(disabled, {"q": 1})) is False
+
+    from agent.tool_guardrails import ToolGuardrailDecision
+    cap = ToolGuardrailDecision(action="block", code="loop_web_search_cap", tool_name="web_search", count=50)
+    assert ToolCallGuardrailController().try_auto_recover(cap) is False
+    assert ToolCallGuardrailController().try_auto_recover(None) is False

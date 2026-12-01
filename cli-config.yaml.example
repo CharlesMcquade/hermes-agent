@@ -657,6 +657,9 @@ tool_loop_guardrails:
   warnings_enabled: true
   hard_stop_enabled: false
   non_interactive_hard_stop_enabled: true
+  # Loop halts absorbed per turn: reset the loop counters and let the model continue with
+  # the halt guidance instead of stopping for a human "continue". 0 = halt immediately.
+  auto_recover_halts: 1
   warn_after:
     exact_failure: 2
     same_tool_failure: 3

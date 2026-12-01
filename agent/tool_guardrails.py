@@ -74,7 +74,9 @@ _DEFAULT_MAX_SUBAGENTS_PER_TURN = 50
 
 # Interactive surfaces plus bounded supervised task loops (subagent stopped by its parent;
 # api_server has a live client) doing real edit -> re-run work keep the warn-only default.
-_ATTENDED_PLATFORMS = frozenset({"cli", "tui", "desktop", "acp", "subagent", "api_server"})
+# "webui" is a live browser chat (a human watches the tool feed and can stop/steer), not an
+# unattended gateway/cron session, so it must not get unattended hard stops by default.
+_ATTENDED_PLATFORMS = frozenset({"cli", "tui", "desktop", "acp", "subagent", "api_server", "webui"})
 
 
 def is_stall_guard_repeatable(tool_name: str) -> bool:
@@ -119,6 +121,10 @@ class ToolCallGuardrailConfig:
     same_tool_failure_halt_after: int = 8
     no_progress_warn_after: int = 2
     no_progress_block_after: int = 5
+    # Self-heal: how many loop halts per turn are absorbed by resetting the loop counters and letting
+    # the model continue (it already sees the halt guidance in the tool result) — the automatic
+    # equivalent of the user replying "continue". 0 disables; the next halt after that is final.
+    auto_recover_halts: int = 1
     idempotent_tools: frozenset[str] = field(default_factory=lambda: IDEMPOTENT_TOOL_NAMES)
     loop_caps: LoopCapConfig = field(default_factory=LoopCapConfig)
 
@@ -140,7 +146,11 @@ class ToolCallGuardrailConfig:
             return _int_at_least(nested, getattr(d, name), 1)
 
         thresholds = {name: threshold(name, *src) for name, src in _THRESHOLD_SOURCES.items()}
-        return cls(loop_caps=LoopCapConfig.from_mapping(data.get("loop_caps")), **flags, **thresholds)
+        auto_recover = _int_at_least(data.get("auto_recover_halts"), d.auto_recover_halts, 0)
+        return cls(
+            loop_caps=LoopCapConfig.from_mapping(data.get("loop_caps")),
+            auto_recover_halts=auto_recover, **flags, **thresholds,
+        )
 
 
 @dataclass(frozen=True)
@@ -307,6 +317,31 @@ class ToolCallGuardrailController:
         self.reset_for_turn()
 
     def reset_for_turn(self) -> None:
+        self._auto_recoveries = 0
+        self._reset_loop_state()
+
+    def try_auto_recover(self, decision: ToolGuardrailDecision | None) -> bool:
+        """Absorb a loop halt by resetting loop counters, up to ``auto_recover_halts`` per turn.
+
+        The halt guidance is already in the tool result the model will read, so continuing is exactly
+        what a user "continue" reply does — minus the round-trip. Per-turn runaway caps (web_search /
+        delegate_task) are never recovered: their counters persist and would re-block immediately.
+        """
+        if decision is None or not decision.should_halt or decision.code.startswith("loop_"):
+            return False
+        if self._auto_recoveries >= self.config.auto_recover_halts:
+            return False
+        self._auto_recoveries += 1
+        web, sub = self._turn_web_search_count, self._turn_subagent_count
+        self._reset_loop_state()
+        self._turn_web_search_count, self._turn_subagent_count = web, sub
+        return True
+
+    @property
+    def auto_recoveries(self) -> int:
+        return self._auto_recoveries
+
+    def _reset_loop_state(self) -> None:
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
         self._same_tool_failure_counts: dict[str, int] = {}
         # signature -> a mutating call succeeded since its last failure
