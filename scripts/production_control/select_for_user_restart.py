@@ -25,7 +25,7 @@ import types
 # A subsequent rebuild or control refresh requires fresh admission.
 REFRESH_PIN = '096575e8b5d51ed83fd0bc9f765e03e5a7f59c41ff079f23eee2b191f60f2c5f'
 OLD_PIN = 'f5610f71fc7a07e3bbd0a2441830c2342ede14b5c38bcc18bf82bba4545fe4c7'
-NEW_PIN = 'b0d30a3ad0d1f70064e787056a6433825ef3ea01e4af2d2cdf3a424653583b49'
+NEW_PIN = 'f1e873b6f0a6312b61f39f77834a420f0dfb02a36f16f876fdf67de779dc0a84'
 MODULES = ('production_launcher', 'restart_production', 'native_identity',
            'control_refresh', 'watchdog', 'approved_restart_job')
 ORDER = ['Restart WebUI', 'Reconnect and verify candidate WebUI native identity',
