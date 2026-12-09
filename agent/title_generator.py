@@ -23,7 +23,7 @@ from agent.auxiliary_client import call_llm
 from agent.context_compressor import LEGACY_SUMMARY_PREFIX
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from session_rules.turns import flatten_message_text
-from agent.title_policy import TITLE_RESPONSE_FORMAT, normalize_title, title_prompt
+from agent.title_policy import TITLE_RESPONSE_FORMAT, _title_parts, normalize_title, title_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -649,8 +649,11 @@ def _clean_title(text: str, source: str = "") -> Optional[str]:
     title was generated from; it lets byte-spelled characters the user typed be restored."""
     typed = _typed_chars(source) if source else None
     text = _repair_mojibake(text or "", typed)
-    if typed is not None and (text := _repair_spelled_chars(text, typed)) is None:
-        return None
+    if typed is not None:
+        repaired = _repair_spelled_chars(text, typed)
+        if repaired is None:
+            return None
+        text = repaired
     title = _strip_title_prefix(" ".join((text or "").split()).strip("\"'").strip()).rstrip(".!,;:")
     if len(title) > 80:
         title = title[:77].rstrip() + "..."
@@ -765,20 +768,38 @@ def generate_title(
         )
         message = response.choices[0].message
         body = message.content or _title_from_reasoning(message)
-        # Preserve the fork's legacy tag/name JSON too; upstream's extractor only recognizes title JSON.
+        truncated = getattr(response.choices[0], "finish_reason", None) == "length"
+        # Validate the complete payload's structure first, so duplicate JSON
+        # fields and trailing prose cannot be erased by extracting/repairing a
+        # title before validation. Content validation follows repair below:
+        # otherwise byte-spelled user text is rejected before its repair runs.
+        if _title_parts(body or "") is None:
+            if truncated:
+                logger.warning("Title generation ended with finish_reason=length before returning a usable title")
+            raise ValueError("Title model returned invalid output")
         raw_title = _extract_title_text(body) or body
-        # Preserve upstream's encoding repair and answer guards, then enforce the fork's
-        # open-vocabulary [Tag] Name policy as the storage gate.
+        if len(raw_title.strip()) > 80:
+            if truncated:
+                logger.warning("Title generation ended with finish_reason=length before returning a usable title")
+            raise ValueError("Title model returned an overlong title")
         cleaned = _clean_title(raw_title, user_snippet)
-        if cleaned is not None and _is_answer_shaped(" ".join(raw_title.split())):
+        if cleaned is None:
+            if truncated:
+                logger.warning("Title generation ended with finish_reason=length before returning a usable title")
+            raise ValueError("Title model returned invalid output")
+        guard_text = cleaned.split("] ", 1)[1] if "] " in cleaned else cleaned
+        if _is_answer_shaped(" ".join(guard_text.split())):
             logger.debug("Rejecting answer-shaped title output (%r)", cleaned)
             return None
-        if cleaned is not None and _is_prompt_example_echo(cleaned):
+        echo_candidate = cleaned
+        if echo_candidate.startswith("[") and "] " in echo_candidate:
+            echo_candidate = echo_candidate.split("] ", 1)[1]
+        if _is_prompt_example_echo(echo_candidate):
             logger.debug("Rejecting prompt-example echo title: %r", cleaned)
             return None
-        # Validate the complete model output: upstream's permissive extractor repairs
-        # ordinary titles but must not erase duplicate fields or trailing prose first.
-        title = normalize_title(body or "", user_snippet)
+        # Validate the repaired value, not the original bytes, so mojibake fixes
+        # survive storage without relaxing the complete-payload validation above.
+        title = normalize_title(cleaned, user_snippet)
         if title is not None:
             return title
         raise ValueError("Title model returned invalid output")
@@ -1042,8 +1063,8 @@ def maybe_auto_title(
     # profile whose turn this is: a bare Thread starts with an empty context and lands on the launch
     # profile under multiplex, titling X's session with the default profile's model and billing its key.
     from agent.memory_provider import spawn_context_thread
-    upgrade_kwargs = dict(failure_callback=failure_callback, main_runtime=main_runtime, title_callback=title_callback,
-                          runtime_validator=runtime_validator)
+    upgrade_kwargs: dict[str, Any] = dict(failure_callback=failure_callback, main_runtime=main_runtime,
+                                          title_callback=title_callback, runtime_validator=runtime_validator)
     if isinstance(title_preview, str) and title_preview.strip():
         upgrade_kwargs["title_preview"] = title_preview
     target, args = auto_title_session, (session_db, session_id, user_message)

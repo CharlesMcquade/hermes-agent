@@ -1,7 +1,7 @@
 """Outer-iteration bookkeeping for the conversation turn loop, in call order:
 ``begin_iteration`` (pending redirect, interrupt / review-budget / iteration-budget exits),
 ``prepare_iteration`` (``agent:step`` callback, skill-nudge counter, pre-API ``/steer`` drain as a
-standalone user row after the newest tool result, run-budget wrap-up notice, tool_call
+standalone user row appended after a live tool-result tail, run-budget wrap-up notice, tool_call
 argument sanitization, interrupt-placeholder ghost-row neutralisation, role-alternation repair),
 ``announce_api_call`` (verbose summary / quiet spinner) and, after the retry loop,
 ``apply_retry_restarts`` (consumes the ``TurnRetryState`` restart flags). Nothing here
@@ -172,14 +172,11 @@ def prepare_iteration(
     # 401 was a storm, and the pool benched the sole credential for all of them.
     agent._adopt_nous_key_before_expiry()
 
-    # Drain a /steer sent during the last API call so it lands THIS iteration. Delivered as a
-    # standalone user row after the newest tool result (never smeared onto the tool row: that
-    # row is already persisted append-only, so replay would diverge from the live request and
-    # break the prompt cache — same contract as apply_pending_steer_to_tool_results).
-    _drain_steer = getattr(agent, "_drain_pending_steer_with_receipts", None)
-    _pre_api_steer, _receipt_ids = (_drain_steer() if _drain_steer else (agent._drain_pending_steer(), []))
-    if _pre_api_steer:
-        _inject_steer_after_newest_tool_result(agent, messages, _pre_api_steer, _receipt_ids)
+    # Drain a /steer sent during the last API call this iteration only when a
+    # tool result is the live tail. This preserves append-only history and the
+    # same-order replay required by the prompt cache; receipt IDs travel with
+    # the standalone user row for the Worklog projection.
+    _deliver_pending_steer_at_tool_tail(agent, messages)
 
     # One-shot run-budget wrap-up notice at 80% of agent.run_budget_seconds, appended to the
     # newest tool result; off with no budget.
@@ -282,20 +279,26 @@ def _previous_tool_round(messages: Any) -> list:
     return []
 
 
-def _inject_steer_after_newest_tool_result(
-    agent: Any, messages: Any, steer_text: str, receipt_ids: Any = None,
-) -> None:
-    """Append the steer marker as a standalone user row after the newest tool message; with no
-    tool message, put the text back so the post-tool-execution drain delivers it later."""
-    for _si in range(len(messages) - 1, -1, -1):
-        _sm = messages[_si]
-        if isinstance(_sm, dict) and _sm.get("role") == "tool":
-            from agent.prompt_builder import steer_user_row
-            messages.insert(_si + 1, steer_user_row(steer_text, receipt_ids=receipt_ids))
-            logger.debug("Pre-API-call steer drain: appended user row after tool msg at index %d", _si)
-            return
-    from agent.agent_runtime_helpers import _requeue_pending_steer
-    _requeue_pending_steer(agent, steer_text)
+def _deliver_pending_steer_at_tool_tail(agent: Any, messages: Any) -> bool:
+    """Drain the pending steer and append it as a standalone user row, only when
+    ``messages[-1]`` is a tool result (the live tail). Otherwise drain nothing: the steer stays
+    in its buffer, tickets and order untouched, for ``apply_pending_steer_to_tool_results`` or
+    the turn finalizer's hand-back. Never inserts mid-list: rows before the tail belong to an
+    earlier turn or were already sent and flushed append-only, so an insert would make the
+    live request differ from every replay of state.db and break the prompt cache."""
+    if not (messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool"):
+        return False
+    drain = getattr(agent, "_drain_pending_steer_with_receipts", None)
+    if drain is not None:
+        steer_text, receipt_ids = drain()
+    else:
+        steer_text, receipt_ids = agent._drain_pending_steer(), []
+    if not steer_text:
+        return False
+    from agent.prompt_builder import steer_user_row
+    messages.append(steer_user_row(steer_text, receipt_ids=receipt_ids))
+    logger.debug("Pre-API-call steer drain: appended user row after the tool-result tail")
+    return True
 
 
 @dataclass
@@ -372,6 +375,9 @@ def begin_iteration(
 
     _redirect_text = agent._drain_pending_redirect()
     if _redirect_text:
+        # A steer accepted while a tool result is still the tail lands there first; once the
+        # correction rows follow, the tail is no longer a tool result and an insert would bury it.
+        _deliver_pending_steer_at_tool_tail(agent, messages)
         _apply_active_turn_redirect(agent, messages, _redirect_text)
         if isinstance(original_user_message, str):
             original_user_message = (

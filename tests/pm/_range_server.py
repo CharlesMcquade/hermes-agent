@@ -112,7 +112,7 @@ class _ThreadingRangeServer(ThreadingHTTPServer):
 
 
 @pytest.fixture
-def dl_server():
+def _reset_handler() -> None:
     RangeHandler.payloads = {}
     RangeHandler.ranges_seen = []
     RangeHandler.abort_after = None
@@ -120,6 +120,11 @@ def dl_server():
     RangeHandler.no_range = False
     RangeHandler.etags = True
     RangeHandler.chunk = 1 << 20
+
+
+@pytest.fixture
+def dl_server():
+    _reset_handler()
     server = _ThreadingRangeServer(("127.0.0.1", 0), RangeHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -128,6 +133,9 @@ def dl_server():
     finally:
         server.shutdown()
         server.server_close()
+        # Tests configure the shared class directly; subclasses served without
+        # this fixture inherit whatever the last test left (e.g. no_range).
+        _reset_handler()
 
 
 def url(server, path: str) -> str:

@@ -130,6 +130,11 @@ def _looks_like_ollama_endpoint(base_url: str | None) -> bool:
     return bool(host) and (host == "ollama.com" or host.endswith(".ollama.com") or "ollama" in host.split("."))
 
 
+def _always_thinks(model: str | None) -> bool:
+    """Models that reject ``reasoning_effort: "none"`` (MiniMax-M4 / M3.1-Flash via any OpenAI-compatible host)."""
+    return str(model or "").strip().lower().rsplit("/", 1)[-1] in {"minimax-m4", "minimax-m3.1-flash"}
+
+
 class CustomProfile(ProviderProfile):
     """Custom/Ollama local provider — think=false and num_ctx support."""
 
@@ -200,13 +205,11 @@ class CustomProfile(ProviderProfile):
             _effort = (reasoning_config.get("effort") or "").strip().lower()
             _enabled = reasoning_config.get("enabled", True)
             if _effort == "none" or _enabled is False:
-                # Ollama's /v1/chat/completions silently ignores
-                # extra_body.think (only /api/chat honours it — ollama#14820)
-                # but respects the top-level reasoning_effort field, so both
-                # are needed to actually stop a thinking-capable model from
-                # reasoning (#25758). Endpoints that recognize neither simply
-                # ignore them.
-                top_level["reasoning_effort"] = "none"
+                # MiniMax-M4 / M3.1-Flash always think and 400 on "none", so
+                # give them the lowest supported level. Ollama also needs the
+                # endpoint-specific flag in addition to the OpenAI-compatible
+                # reasoning_effort field (#14820).
+                top_level["reasoning_effort"] = "low" if _always_thinks(model) else "none"
                 if _looks_like_ollama_endpoint(base_url):
                     extra_body["think"] = False
             elif _effort and base_url_host_matches(str(base_url or ""), "api.groq.com"):
@@ -256,11 +259,9 @@ custom = CustomProfile(
     ),
     env_vars=(),  # No fixed key — custom endpoint
     base_url="",  # User-configured
-    # Without this, no max_tokens is sent and Ollama falls back to its internal
-    # num_predict=128, truncating responses after a few tokens (#39281). This is
-    # only a floor used when the user hasn't set model.max_tokens — they can
-    # override per-model — so we set it generously rather than lowballing it.
-    default_max_tokens=65536,
+    # An arbitrary client ceiling can exceed a local server's actual output limit.
+    # The endpoint owns its generation default.
+    relay_aware_catalog=True,  # _custom_catalog lists the configured endpoint itself
 )
 
 register_provider(custom)

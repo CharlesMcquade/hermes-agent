@@ -9,6 +9,8 @@ context). Per-route rate limiting,
 idempotency cache, body-size caps checked before reading. Generic HMAC V2 binds a timestamp for
 replay protection; body-only V1 is rejected because its signature never expires."""
 
+from __future__ import annotations
+
 import asyncio
 from contextvars import ContextVar
 from copy import deepcopy
@@ -49,6 +51,7 @@ from gateway.platforms.webhook_mcp_events import (
     handle_mcp_event_control, mcp_event_delivery_id, render_mcp_event_prompt)
 from gateway.response_filters import is_autonomous_silence_response
 from gateway.webhook_targets import is_dispatchable_target, is_known_platform as _is_known_platform
+from persistence import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +99,7 @@ class _WebhookDeliveryIdentity:
     delivery_id: str
 
     @classmethod
-    def from_parts(cls, profile: Optional[str], route: str, delivery_id: str) -> "_WebhookDeliveryIdentity":
+    def from_parts(cls, profile: Optional[str], route: str, delivery_id: str) -> _WebhookDeliveryIdentity:
         return cls(profile=profile or "default", route=route, delivery_id=delivery_id)
 
     @property
@@ -223,6 +226,8 @@ class WebhookAdapter(BasePlatformAdapter):
     serves_profile_prefix: bool = True
 
     def __init__(self, config: PlatformConfig):
+        from hermes_constants import get_routing_process_hermes_home
+
         super().__init__(config, Platform.WEBHOOK)
         extra = config.extra
         # Empty string / null host normalises to None ("bind all families").
@@ -230,6 +235,9 @@ class WebhookAdapter(BasePlatformAdapter):
         self._port: int = int(extra.get("port", DEFAULT_PORT))
         self._global_secret: str = extra.get("secret", "")
         self._static_routes: dict[str, dict] = extra.get("routes", {})
+        # Durable admission reloads routes under the target profile, and an embedding host may
+        # mirror a served profile into HERMES_HOME; the store belongs to the launch listener.
+        self._subscriptions_path = get_routing_process_hermes_home() / _DYNAMIC_ROUTES_FILENAME
         self._dynamic_routes: dict[str, dict] = {}
         self._dynamic_routes_stat: Optional[tuple] = None
         self._routes: dict[str, dict] = dict(self._static_routes)
@@ -475,9 +483,8 @@ class WebhookAdapter(BasePlatformAdapter):
         atomic rename, which also gives the file a new inode, so a restored mtime cannot hide a change;
         ``file_cache_version`` also catches a same-tick same-size edit made in place (a hand edit).
         """
-        from hermes_constants import get_hermes_home
         from utils import file_cache_version
-        subs_path = get_hermes_home() / _DYNAMIC_ROUTES_FILENAME
+        subs_path = self._subscriptions_path
         try:
             stat_key = file_cache_version(subs_path)
         except FileNotFoundError:
@@ -967,7 +974,7 @@ class WebhookAdapter(BasePlatformAdapter):
             prompt = slash_text
         source._webhook_toolsets = deepcopy(route_config.get("toolsets"))
         event = MessageEvent(text=prompt, message_type=MessageType.TEXT, source=source, raw_message=payload,
-                             message_id=delivery_id)
+                             message_id=delivery_id, timestamp=datetime.fromtimestamp(0, UTC))
         event._webhook_delivery = delivery
         if slash_text is not None:
             event.allow_gateway_control = True
@@ -980,6 +987,7 @@ class WebhookAdapter(BasePlatformAdapter):
             event.media_urls = [m[0] for m in media]
             event.media_types = [m[1] for m in media]
             event.message_type = MessageType.PHOTO
+        event.set_webhook_delivery_platforms(route_config.get("deliver", "log"))
         runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
         if runner is None:
             # Unbound legacy runner: fire-and-forget dispatch, as the pre-durable path did. A bound
@@ -1001,9 +1009,14 @@ class WebhookAdapter(BasePlatformAdapter):
             publish_delivery_info()
             return "accepted"
         from gateway.platforms.webhook_ingress import admit_producer
-        event.timestamp = datetime.fromtimestamp(0, UTC)
         try:
             receipt = await admit_producer(self, event)
+        except AuthorityRefusal as exc:
+            logger.error("[webhook] Delivery %s on route %s refused (%s)%s", delivery_id, route_name, exc.reason,
+                         f": {exc.detail}" if exc.detail else "")
+            from gateway.platforms.webhook_attachments import discard_snapshots
+            discard_snapshots(media)
+            return None
         except Exception:
             logger.exception("[webhook] Durable admission failed for %s", delivery_id)
             from gateway.platforms.webhook_attachments import discard_snapshots
@@ -1271,11 +1284,16 @@ class WebhookAdapter(BasePlatformAdapter):
         """Route response to another platform (telegram, discord, etc.)."""
         if not self.gateway_runner:
             return SendResult(success=False, error="No gateway runner for cross-platform delivery")
+        profile = delivery.get("profile")
         try:
             target_platform = Platform(platform_name)
         except ValueError:
-            return SendResult(success=False, error=f"Unknown platform: {platform_name}")
-        profile = delivery.get("profile")
+            from hermes_cli.left_core_migration import platform_install_hint
+            from hermes_cli.profiles import get_profile_dir
+            # The routed profile's plugin state and commands, read from its home: entering its runtime scope
+            # here would resolve its secrets on the event loop just to word an error.
+            hint = platform_install_hint(platform_name, get_profile_dir(profile) if profile else None)
+            return SendResult(success=False, error=f"Unknown platform: {platform_name}{hint}")
         if not (adapter := self._find_adapter(target_platform, profile)):
             return SendResult(success=False, error=f"Platform {platform_name} not connected")
         extra = delivery.get("deliver_extra", {})

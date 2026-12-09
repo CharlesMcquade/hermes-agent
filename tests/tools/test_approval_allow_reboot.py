@@ -8,14 +8,14 @@ manual/smart policy and unattended deny modes still apply.
 import pytest
 
 import hermes_cli.config as hc
-from tools.approval import (
+from approval.gate import (
     check_all_command_guards,
     check_dangerous_command,
     disable_session_yolo,
     enable_session_yolo,
 )
-from tools.approval_context import reset_current_session_key, set_current_session_key
-from tools.approval_detection import detect_dangerous_command, detect_hardline_command
+from approval.context import reset_current_session_key, set_current_session_key
+from approval.detection.patterns import detect_dangerous_command, detect_hardline_command
 
 
 _POWER_COMMANDS = [
