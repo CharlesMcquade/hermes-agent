@@ -32,7 +32,7 @@ import argparse, datetime as dt, hashlib, json, os, plistlib, re, subprocess, sy
 from pathlib import Path
 
 HOME = Path.home()
-PY = "/opt/homebrew/bin/python3"
+PY = sys.executable
 TOOLS = Path(__file__).resolve().parent
 BASE = HOME / ".hermes/maintenance"
 CONTROLS = BASE / "control-refresh-versions/verity-startup-stable-v3"

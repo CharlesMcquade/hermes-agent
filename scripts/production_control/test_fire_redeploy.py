@@ -11,6 +11,31 @@ def _run(*args, timeout=60):
     return subprocess.run([PY, "-B", str(TOOL), *args], text=True, capture_output=True, env=ENV, timeout=timeout)
 
 
+def test_release_subprocesses_and_runner_use_invoking_python(monkeypatch, tmp_path):
+    import argparse, json, plistlib
+
+    sys.path.insert(0, str(TOOL.parent))
+    import fire_redeploy as fr
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append([str(part) for part in cmd])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(fr.subprocess, "run", fake_run)
+    fr.phase_retire(None, None)
+    assert calls[0][0] == sys.executable
+
+    op = tmp_path / "op"
+    op.mkdir()
+    (op / "arm-state.json").write_text(json.dumps({"op_id": "a" * 32, "attempt": 1,
+                                                    "plan_sha256": "b" * 64}))
+    fr.phase_dispatch(op, argparse.Namespace(attempt=1))
+    runner = plistlib.loads((op / "attempt1.plist").read_bytes())
+    assert runner["ProgramArguments"][0] == sys.executable
+
+
 def test_validation_scope_flags_map_onto_the_gate_config(tmp_path):
     sys.path.insert(0, str(TOOL.parent))
     import argparse, fire_redeploy as fr
