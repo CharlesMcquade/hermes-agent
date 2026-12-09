@@ -307,6 +307,9 @@ commands=[]
 def sink(cmd,**kwargs):
  if Path(cmd[0]).name=='git':
   return subprocess.CompletedProcess(cmd,1,'','')
+ # Upstream's git resolver probes developer tools read-only; treat like git: unavailable, not a service action.
+ if cmd==['/usr/bin/xcode-select','-p']:
+  return subprocess.CompletedProcess(cmd,2,'','')
  commands.append(cmd)
  if cmd[:2]==['launchctl','print']:
   if cmd[2].startswith('user/'): return subprocess.CompletedProcess(cmd,113,'','')
