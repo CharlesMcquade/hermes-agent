@@ -5,7 +5,7 @@
     "properties": {
       "action": {
         "default": "spawn",
-        "description": "Default 'spawn'. Live control of running children: 'list' = ids/goals/status/transcripts; 'steer' = queue course-correction text into one child (subagent_id + message) without stopping it; 'stop' = end one child early (partial result still returns); 'continue' = give a FINISHED child a follow-up: it resumes its own conversation and returns like a spawn. 'finalize' = opt exact async delegation_ids into late-result triage when your TASK is complete; call BEFORE your final answer, never merely because a turn ends. 'inspect' = read retained results for exact IDs owned by this parent, including quiet results. Control actions return immediately; goal/tasks are ignored unless spawning.",
+        "description": "Live control of running children: 'list' = ids/goals/status/transcripts; 'steer' = queue course-correction text into one child without stopping it; 'stop' = end one child early (partial result still returns); 'continue' = give a FINISHED child a follow-up: it resumes its own conversation and returns like a spawn. 'finalize' = opt exact async delegation_ids into late-result triage when your TASK is complete; call BEFORE your final answer, never merely because a turn ends. 'inspect' = read retained results for exact IDs owned by this parent, including quiet results. Control actions return immediately; tasks are ignored unless spawning.",
         "enum": [
           "spawn",
           "list",

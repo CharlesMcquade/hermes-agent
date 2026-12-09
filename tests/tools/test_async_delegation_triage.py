@@ -4,7 +4,7 @@ import time
 import json
 from types import SimpleNamespace
 
-from tools import async_delegation as ledger
+from agent.subagents import background as ledger
 
 
 def _finished(delegation_id, parent="parent-A", completed_at=None):
@@ -156,7 +156,7 @@ def test_owner_inspects_quiet_result_after_ledger_restart(monkeypatch, tmp_path)
     assert ledger.settle_late_result("parent-A", "mine", token, "suppress")
     # Clear the live registry. Inspection uses only the on-disk DB and exact owner.
     monkeypatch.setattr(ledger, "_records", {})
-    from tools.delegate_tool import delegate_task
+    from tools.delegate_task_tool import delegate_task
     parent = SimpleNamespace(session_id="parent-A")
     response = json.loads(delegate_task(action="inspect", delegation_ids=["mine", "other", "missing"], parent_agent=parent))
     assert response["action"] == "inspect"

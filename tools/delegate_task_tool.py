@@ -190,10 +190,15 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
                 "course-correction text into one child without stopping it; 'stop' = end one child "
                 "early (partial result still returns); 'continue' = give a FINISHED child a follow-up: "
                 "it resumes its own conversation and returns like a spawn. "
+                "'finalize' = opt exact async delegation_ids into late-result triage when your TASK is complete; "
+                "call BEFORE your final answer, never merely because a turn ends. "
+                "'inspect' = read retained results for exact IDs owned by this parent, including quiet results. "
                 "Control actions return immediately; tasks are ignored unless spawning.",
-                enum=["spawn", "list", "steer", "stop", "continue"], default="spawn",
+                enum=["spawn", "list", "steer", "stop", "continue", "finalize", "inspect"], default="spawn",
             ),
             "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
+            "delegation_ids": {"type": "array", "items": {"type": "string"},
+                               "description": "Exact async completion-unit ids from background dispatch (action='finalize' or 'inspect')."},
             "message": _p(
                 "string",
                 "Required for action='steer': the course correction, delivered to the child as a user "
@@ -206,7 +211,7 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
 }
 
 
-_LIVE_CONTROL_PARAMS = frozenset({"action", "subagent_id", "message"})
+_LIVE_CONTROL_PARAMS = frozenset({"action", "subagent_id", "message", "delegation_ids"})
 
 
 def oneshot_delegate_function(function: dict) -> dict:
@@ -277,6 +282,7 @@ registry.register(
         max_iterations=args.get("max_iterations"), role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
+        delegation_ids=args.get("delegation_ids"),
         parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,

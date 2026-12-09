@@ -87,6 +87,9 @@ def _bound_json_error_result(result: str) -> str:
 _TOOL_MODULES: tuple[str, ...] = (
     "tools.annotate_preview_tool",
     "tools.browser_cdp_tool",
+    "tools.browser_cdp_extension_tool",  # CDP-RELAY (fork)
+    "tools.browser_cdp_remote_tool",  # CDP-RELAY (fork)
+    "tools.browser_cdp_sidecar_tool",  # CDP-RELAY (fork)
     "tools.browser_dialog_tool",
     "tools.browser_use_cli",
     "tools.browser_vault_tool",

@@ -111,7 +111,6 @@ class _ThreadingRangeServer(ThreadingHTTPServer):
     request_queue_size = 16
 
 
-@pytest.fixture
 def _reset_handler() -> None:
     RangeHandler.payloads = {}
     RangeHandler.ranges_seen = []

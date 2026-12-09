@@ -5,9 +5,12 @@
       "stable": 1836,
       "volatile": 1268
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10991,
     "tools": [
       "browser_cdp",
+      "browser_cdp_extension",
+      "browser_cdp_remote",
+      "browser_cdp_sidecar",
       "browser_dialog",
       "browser_exec",
       "clarify",
@@ -36,9 +39,12 @@
       "stable": 1225,
       "volatile": 1268
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10991,
     "tools": [
       "browser_cdp",
+      "browser_cdp_extension",
+      "browser_cdp_remote",
+      "browser_cdp_sidecar",
       "browser_dialog",
       "browser_exec",
       "clarify",
@@ -67,9 +73,12 @@
       "stable": 1646,
       "volatile": 1266
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10991,
     "tools": [
       "browser_cdp",
+      "browser_cdp_extension",
+      "browser_cdp_remote",
+      "browser_cdp_sidecar",
       "browser_dialog",
       "browser_exec",
       "clarify",
@@ -98,9 +107,12 @@
       "stable": 2420,
       "volatile": 1264
     },
-    "tool_tokens": 9524,
+    "tool_tokens": 11071,
     "tools": [
       "browser_cdp",
+      "browser_cdp_extension",
+      "browser_cdp_remote",
+      "browser_cdp_sidecar",
       "browser_dialog",
       "browser_exec",
       "clarify",
@@ -129,9 +141,12 @@
       "stable": 1225,
       "volatile": 1268
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10991,
     "tools": [
       "browser_cdp",
+      "browser_cdp_extension",
+      "browser_cdp_remote",
+      "browser_cdp_sidecar",
       "browser_dialog",
       "browser_exec",
       "clarify",
@@ -160,9 +175,12 @@
       "stable": 1018,
       "volatile": 1268
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10991,
     "tools": [
       "browser_cdp",
+      "browser_cdp_extension",
+      "browser_cdp_remote",
+      "browser_cdp_sidecar",
       "browser_dialog",
       "browser_exec",
       "clarify",
@@ -191,9 +209,12 @@
       "stable": 1552,
       "volatile": 1269
     },
-    "tool_tokens": 10100,
+    "tool_tokens": 11647,
     "tools": [
       "browser_cdp",
+      "browser_cdp_extension",
+      "browser_cdp_remote",
+      "browser_cdp_sidecar",
       "browser_dialog",
       "browser_exec",
       "clarify",
@@ -223,9 +244,12 @@
       "stable": 1244,
       "volatile": 1269
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10991,
     "tools": [
       "browser_cdp",
+      "browser_cdp_extension",
+      "browser_cdp_remote",
+      "browser_cdp_sidecar",
       "browser_dialog",
       "browser_exec",
       "clarify",
@@ -254,9 +278,12 @@
       "stable": 1330,
       "volatile": 1269
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10991,
     "tools": [
       "browser_cdp",
+      "browser_cdp_extension",
+      "browser_cdp_remote",
+      "browser_cdp_sidecar",
       "browser_dialog",
       "browser_exec",
       "clarify",

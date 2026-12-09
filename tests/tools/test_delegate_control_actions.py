@@ -78,8 +78,8 @@ class _StubParent:
 
 
 def test_finalize_exact_ids_from_parent_agent_not_caller(monkeypatch, tmp_path):
-    from tools import async_delegation as ledger
-    from tools.delegate_tool import DELEGATE_TASK_SCHEMA
+    from agent.subagents import background as ledger
+    from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
     from agent.tool_guardrails import _subagent_spawn_count
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     for ident, owner in (("mine", "owner"), ("foreign", "other")):
@@ -111,8 +111,8 @@ def test_finalize_exact_ids_from_parent_agent_not_caller(monkeypatch, tmp_path):
 
 
 def test_inspect_exact_ids_is_owner_scoped_and_registry_callable(monkeypatch, tmp_path):
-    from tools import async_delegation as ledger
-    from tools.delegate_tool import DELEGATE_TASK_SCHEMA
+    from agent.subagents import background as ledger
+    from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
     from agent.tool_guardrails import _subagent_spawn_count
     from tools.registry import registry
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

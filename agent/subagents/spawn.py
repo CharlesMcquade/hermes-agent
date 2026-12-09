@@ -11,6 +11,7 @@ the delegation call and the summary result, never the child's intermediate
 tool calls or reasoning.
 """
 
+import json
 import logging
 import time
 import weakref
@@ -612,6 +613,7 @@ def delegate_task(
     output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None, action: Optional[str] = None,
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
     credentials_cfg: Optional[dict[str, Any]] = None,
+    delegation_ids: Optional[list[str]] = None,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
@@ -624,13 +626,32 @@ def delegate_task(
         return tool_error(refusal)
 
     normalized_action = (action or "").strip().lower()
+    # DELEGATION-TRIAGE (fork): exact-id inspect/finalize over the async ledger.
+    if normalized_action == "inspect":
+        from agent.subagents.background import inspect_parent_delegations
+        owner = getattr(parent_agent, "session_id", None)
+        if not isinstance(owner, str) or not owner or not isinstance(delegation_ids, list) or not 0 < len(delegation_ids) <= 20 or any(
+            not isinstance(item, str) or not item for item in delegation_ids
+        ):
+            return tool_error("inspect requires the current parent session and 1-20 exact delegation_ids (strings).")
+        return json.dumps({"action": "inspect", "results": inspect_parent_delegations(owner, delegation_ids)})
+    if normalized_action == "finalize":
+        from agent.subagents.background import finalize_parent_delegations
+        owner = getattr(parent_agent, "session_id", None)
+        if not isinstance(owner, str) or not owner or not isinstance(delegation_ids, list) or not delegation_ids or any(
+            not isinstance(item, str) or not item for item in delegation_ids
+        ):
+            return tool_error("finalize requires the current parent session and nonempty delegation_ids (strings).")
+        enrolled = finalize_parent_delegations(owner, delegation_ids)
+        return json.dumps({"action": "finalize", "finalized_delegation_ids": enrolled,
+                           "rejected_delegation_ids": [item for item in dict.fromkeys(delegation_ids) if item not in enrolled]})
     if normalized_action == "continue":
         from agent.subagents.continuation import continue_subagent
         return continue_subagent(subagent_id, message, parent_agent, background=is_truthy_value(background, default=False))
     if normalized_action in _CONTROL_ACTIONS:
         return _handle_control_action(normalized_action, subagent_id, message, parent_agent)
     if normalized_action and normalized_action != "spawn":
-        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, steer, stop, or continue.")
+        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, steer, stop, continue, finalize, or inspect.")
 
     # Operator kill switch (TUI / delegation.pause RPC): blocks NEW spawns only.
     if is_spawn_paused():
