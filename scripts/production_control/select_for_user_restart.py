@@ -62,7 +62,9 @@ def retained(path):
     require(before.st_size <= 64 * 1024 * 1024, 'Oversized input')
     raw = path.read_bytes()
     after = path.stat()
-    require(before == after, 'Input changed during read')
+    # Compare content identity only: the read itself may bump st_atime under load.
+    ident = lambda st: (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    require(ident(before) == ident(after), 'Input changed during read')
     return raw, (tuple(ancestry), after.st_size, after.st_mtime_ns, after.st_ctime_ns)
 
 
