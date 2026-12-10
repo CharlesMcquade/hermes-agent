@@ -518,6 +518,41 @@ _SNAPSHOT_PROVIDER_ALIASES = {
 _GOOGLE_PROVIDER_NAMES = {"google", "gemini", "vertex", "google-gemini", "google-ai-studio", "google-vertex", "vertex-ai"}
 
 
+def _parse_routed_billing_token(
+    model: str, provider_name: str, base_url: Optional[str]
+) -> tuple[str, str] | BillingRoute:
+    """Validate an ``@provider:model`` token without repairing malformed identities."""
+    malformed = ":" not in model
+    declared_l = ""
+    rest = ""
+    if not malformed:
+        declared, rest = model[1:].split(":", 1)
+        declared_l = declared.strip().lower()
+        malformed = not declared_l or not rest.strip() or "@" in rest
+    if not malformed and declared_l == "custom" and ":" in rest:
+        # A routed custom endpoint names itself in the model token
+        # ("@custom:<endpoint>:<model>"); the endpoint name belongs to the
+        # provider, not the model, so org/model identity is preserved.
+        custom_name, custom_model = rest.split(":", 1)
+        if not custom_name.strip() or not custom_model.strip() or "@" in custom_model:
+            malformed = True
+        else:
+            declared_l = f"custom:{custom_name.strip().lower()}"
+            rest = custom_model
+    if not malformed and provider_name:
+        # Explicit provider wins — but only when it agrees with the token's
+        # declared provider. A bare "custom" declaration is compatible with
+        # an explicit "custom:<endpoint>".
+        compatible = provider_name == declared_l or (
+            provider_name.startswith("custom:") and declared_l == "custom"
+        )
+        if not compatible:
+            malformed = True
+    if malformed:
+        return BillingRoute(provider="unknown", model=model, base_url=base_url or "", billing_mode="unknown")
+    return (provider_name or declared_l, rest)
+
+
 def resolve_billing_route(
     model_name: str, provider: Optional[str] = None, base_url: Optional[str] = None
 ) -> BillingRoute:
@@ -525,44 +560,13 @@ def resolve_billing_route(
     base = (base_url or "").strip().lower()
     model = (model_name or "").strip()
 
-    # Routed billing tokens ("@provider:model", #61170 residual): the declared
-    # provider is embedded in the model string. A malformed token (missing
-    # colon, empty provider or model, a second embedded "@", a declared
-    # provider conflicting with an explicit one) is NEVER repaired into a
-    # successful lookup — it resolves to an unknown route so an unknown rate
-    # stays unknown.
+    # Routed billing tokens ("@provider:model", #61170 residual) declare the
+    # provider inside the model. Malformed tokens must remain unknown.
     if model.startswith("@"):
-        malformed = ":" not in model
-        declared_l = ""
-        rest = ""
-        if not malformed:
-            declared, rest = model[1:].split(":", 1)
-            declared_l = declared.strip().lower()
-            malformed = not declared_l or not rest.strip() or "@" in rest
-        if not malformed and declared_l == "custom" and ":" in rest:
-            # A routed custom endpoint names itself in the model token
-            # ("@custom:<endpoint>:<model>"); the endpoint name belongs to the
-            # provider, not the model, so org/model identity is preserved.
-            custom_name, custom_model = rest.split(":", 1)
-            if not custom_name.strip() or not custom_model.strip() or "@" in custom_model:
-                malformed = True
-            else:
-                declared_l = f"custom:{custom_name.strip().lower()}"
-                rest = custom_model
-        if not malformed and provider_name:
-            # Explicit provider wins — but only when it agrees with the token's
-            # declared provider. A bare "custom" declaration is compatible with
-            # an explicit "custom:<endpoint>".
-            compatible = provider_name == declared_l or (
-                provider_name.startswith("custom:") and declared_l == "custom"
-            )
-            if not compatible:
-                malformed = True
-        if malformed:
-            return BillingRoute(provider="unknown", model=model, base_url=base_url or "", billing_mode="unknown")
-        if not provider_name:
-            provider_name = declared_l
-        model = rest
+        routed = _parse_routed_billing_token(model, provider_name, base_url)
+        if isinstance(routed, BillingRoute):
+            return routed
+        provider_name, model = routed
 
     if not provider_name and "/" in model:
         inferred_provider, bare_model = model.split("/", 1)
