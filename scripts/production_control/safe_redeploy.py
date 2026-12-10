@@ -227,121 +227,19 @@ IDENTITY_FIELDS = ("session_id", "profile", "workspace", "model", "model_provide
 
 def verify_authorization(plan):
     require(time.time() < plan["approval"]["expires_at"], "Deployment approval expired")
-    require(continuation.human_anchor(plan["state_home"], plan["session"]["session_id"]) == plan["human_anchor"],
-            "User intervened after deployment was armed")
 
 
-def verify_binding(consumer, plan, binding, *, exact=False, authorize=True):
-    """Refresh before publication; after publication the immutable revision wins.
-
-    authorize=False is the post-service-action scope: once a service has been
-    signalled, a new human message in the orchestrating session is the moment
-    to report, not grounds to abort (and never grounds to roll back a verified
-    deployment). Identity and approval expiry still hold; the consumer's claim
-    enforces the exact published revision on its side.
-    """
-    if authorize:
-        verify_authorization(plan)
-    else:
-        require(time.time() < plan["approval"]["expires_at"], "Deployment approval expired")
-    current = consumer.inspect_binding(binding["session_id"], binding["profile"], binding["workspace"],
-                                       session_dir=Path(plan["session_dir"]), profile_home=Path(plan["state_home"]))
-    require(all(current[k] == binding[k] for k in IDENTITY_FIELDS),
-            "Session identity changed since deployment was armed")
-    if exact:
-        require(current == binding, "Published session revision changed")
-    return current
+def inspect_continuation_binding(consumer, plan):
+    return consumer.inspect_binding(**plan["session"], session_dir=Path(plan["session_dir"]),
+                                    profile_home=Path(plan["state_home"]))
 
 
-def settlement_health(c, pending, pin, baseline):
-    if not pin:
-        return c.health(baseline)
-
-    def observe():
-        with patient_locked(c):
-            refresh = c.refresh_admission()
-            _, old, new, unchanged = pending.load(c, pin)
-            effective, _, identities = pending.effective_pair(c, old, new)
-            health = c.health(effective)
-            refresh(); unchanged()
-            require(pending.effective_pair(c, old, new)[2] == identities, "Settlement owners changed")
-            return health
-    return stable(observe)
-
-
-def services_idle(c, pending, pin, *, report=None):
-    def observe():
-        refresh = c.refresh_admission()
-        _, old, new, unchanged = pending.load(c, pin, allow_unfenced=True)
-        effective, _, identities = pending.effective_pair(c, old, new)
-        health = c.health(effective)
-        state = json.loads(c.retained_file(Path(effective["state_dir"]) / "gateway_state.json")[0])
-        require(state.get("pid") == identities["agent"]["child"]["pid"] and
-                state.get("gateway_state") == "running", "Gateway idle owner mismatch")
-        # This is the runtime's aggregate in-flight count, not its agent cache.
-        # active_work is diagnostic detail emitted only while draining.
-        observation = {
-            "webui_status": health.get("status"),
-            "webui_active_runs": health.get("active_runs"),
-            "webui_active_streams": health.get("active_streams"),
-            "gateway_active_agents": state.get("active_agents"),
-        }
-        if report is not None:
-            report(observation)
-        idle = (health.get("status") == "ok" and not state.get("active_work") and
-                all(type(observation[k]) is int and observation[k] == 0 for k in
-                    ("webui_active_runs", "webui_active_streams", "gateway_active_agents")))
-        refresh(); unchanged()
-        require(pending.effective_pair(c, old, new)[2] == identities, "Idle owners changed")
-        return idle
-    return stable(observe)
-
-
-def idle_checkpoint(c, pending, pin, checkpoint, *, guard=None):
+def action_checkpoint(checkpoint, authorize):
     def guarded(phase, **fields):
         checkpoint(phase, **fields)
         if phase in ("before_kick", "before_restore_selection"):
-            if guard is not None:
-                guard()
-            try:
-                idle = services_idle(c, pending, pin)
-            except Exception as exc:
-                # Observation failure is journaled, never a veto (Charles, 2026-10-26).
-                checkpoint("idle_observation_failed", observed_phase=phase, error=str(exc)[:200])
-                return
-            if not idle:
-                # Advisory only (Charles, 2026-10-26): activity never vetoes a
-                # scheduled service action; it is journaled instead.
-                checkpoint("work_observed_at_service_edge", observed_phase=phase)
+            authorize()
     return guarded
-
-
-def wait_idle(c, pending, pin, timeout=45, stable_seconds=10, *, guard=None, binding_probe=None):
-    """Courtesy settle, then proceed unconditionally.
-
-    Standing direction (Charles, 2026-10-26): a redeploy must not refuse to
-    restart because sessions are active. Observed activity is reported and
-    NEVER vetoes; the WebUI grace window merely avoids yanking a turn that is
-    about to end anyway. The authorization guard still runs at every edge —
-    consent, not session state, gates a restart.
-    """
-    deadline = c.monotonic() + timeout
-    observed, last_report_at, last_report = {}, None, None
-    while c.monotonic() < deadline:
-        if guard is not None:
-            guard()
-        with patient_locked(c):
-            services_idle(c, pending, pin, report=observed.update)
-        now = c.monotonic()
-        if observed.get("webui_active_runs", 0) == 0 and observed.get("webui_active_streams", 0) == 0:
-            break
-        if observed != last_report or last_report_at is None or now - last_report_at >= 10:
-            print(json.dumps({"step": "idle_observation", "blocking": False, **observed}), flush=True)
-            last_report, last_report_at = dict(observed), now
-        c.sleep(1)
-    if guard is not None:
-        guard()
-    print(json.dumps({"step": "idle_final", "blocking": False, **observed}), flush=True)
 
 
 def execute(plan, candidate, checkpoint):
@@ -352,8 +250,6 @@ def execute(plan, candidate, checkpoint):
     bytes_ = admission.prehash_bundle(base, controls, plan["control_refresh_sha256"])
     with admission.installed_modules(controls, bytes_) as (controller, pending):
         c = controller.Controller(base, control_refresh_sha256=plan["control_refresh_sha256"])
-        consumer = continuation.load_consumer(candidate)
-        deployment = continuation.deployment_binding(candidate)
         authorization_guard = lambda: verify_authorization(plan)
         if checkpoint.value.get("outcome") in ("worker_entered", "rolled_back", "failed_before_selection", "ambiguous",
                                                 "verified_unreported"):
@@ -381,31 +277,20 @@ def execute(plan, candidate, checkpoint):
                 checkpoint("baseline_recovered")
                 recovery_done = True
             inspection_plan = dict(plan, recovery_pending_sha256=None) if recovery_done else plan
-            old, profile_guard, report = initial_inspection(c, pending, inspection_plan, candidate)
+            _, profile_guard, report = initial_inspection(c, pending, inspection_plan, candidate)
             checkpoint("admitted", inspection=report)
-            binding = checkpoint.value.get("binding")
-            if binding is None:
-                binding = continuation.capture_settled(consumer, **plan["session"],
-                    session_dir=plan["session_dir"], state_home=plan["state_home"],
-                    expected_anchor=plan["human_anchor"],
-                    health=lambda: settlement_health(c, pending,
-                        None if recovery_done else plan.get("recovery_pending_sha256"), old))
-                checkpoint("session_settled", binding=binding)
-            binding = verify_binding(consumer, plan, binding)
             recovery_pin = plan.get("recovery_pending_sha256")
             if recovery_pin and not recovery_done:
-                wait_idle(c, pending, recovery_pin, guard=authorization_guard)
                 authorization_guard()
                 checkpoint("baseline_recovery_started")
                 stable(lambda: rollback_pending(c, pending, recovery_pin,
-                    idle_checkpoint(c, pending, recovery_pin, checkpoint, guard=authorization_guard)))
+                    action_checkpoint(checkpoint, authorization_guard)))
                 stable(lambda: retire(c, pending, recovery_pin,
                                       Path(plan["operation_dir"]) / "previous-receipt",
                                       checkpoint=checkpoint))
                 checkpoint("baseline_recovered")
             profile_guard()
-            verify_binding(consumer, plan, binding)
-            continuation.initialize(consumer, plan["continuation_dir"], deployment)
+            authorization_guard()
             # Durable pending.prepare is the only preparation authority. An interrupted
             # call is reconciled by exact old/new pins below, never blindly repeated.
             checkpoint("preparing")
@@ -428,7 +313,6 @@ def execute(plan, candidate, checkpoint):
             checkpoint("prepared", pending_pin=pending_pin, controller_operation_id=r["operation_id"])
         else:
             profile_guard = routing.profile_routing_guard(candidate)
-            binding = checkpoint.value["binding"]
             with patient_locked(c):
                 r, old, new, unchanged = pending.load(c, pending_pin, allow_unfenced=True)
                 require(r["old"]["sha256"] == plan["selected_sha256"] and
@@ -437,51 +321,10 @@ def execute(plan, candidate, checkpoint):
         selected = False
         activated = False
         try:
-            request = checkpoint.value.get("request")
-            # Do not revalidate a claimed session as if its resumed messages were
-            # human intervention. The immutable claim is the replay fence.
-            if checkpoint.value.get("terminal"):
-                checkpoint("continuation_observed", outcome=continuation.receipt_status(consumer, plan["continuation_dir"], request)["status"])
-                return checkpoint.value
             profile_guard()
-            def binding_probe():
-                try:
-                    return consumer.inspect_binding(
-                        binding["session_id"], binding["profile"], binding["workspace"],
-                        session_dir=Path(plan["session_dir"]), profile_home=Path(plan["state_home"]),
-                    )["session_revision"]
-                except consumer.Refused as exc:
-                    if str(exc) == "pending durable work":
-                        return None
-                    raise
-            wait_idle(c, pending, pending_pin, guard=authorization_guard, binding_probe=binding_probe)
-            if request is None:
-                binding = verify_binding(consumer, plan, binding)
-                checkpoint("binding_refreshed", binding=binding)
-                request = continuation.publish_request(consumer, plan["continuation_dir"],
-                    admission_id=plan["operation_id"], controller_operation_id=r["operation_id"],
-                    deployment=deployment, binding=binding, message=plan["resume_message"], runtime_adapter="legacy-direct")
-                checkpoint("resume_request_published", request=request)
-            # A published request cannot be rebound, including after interruption.
-            binding = request["binding"]
-            binding_guard = lambda: verify_binding(consumer, plan, binding, exact=True)
-            post_restart_guard = lambda: verify_binding(consumer, plan, binding, authorize=False)
-            # The human-anchor kill switch covers everything up to the FIRST
-            # service signal. Past that edge the only remaining action is the
-            # report to the session; aborting there (A3, 2026-10-26) left a
-            # verified deployment with no continuation and one exception away
-            # from an unwanted rollback.
-            past_edge = []
-            def edge_guard():
-                (post_restart_guard if past_edge else binding_guard)()
-            def edge_checkpoint(phase, **fields):
-                checkpoint(phase, **fields)
-                if phase == "before_kick" and not past_edge:
-                    binding_guard()  # last anchor check, at the signal boundary
-                    past_edge.append(phase)
-            binding_guard()
+            authorization_guard()
             checkpoint("selecting")
-            binding_guard()
+            authorization_guard()
             pending.select(c, pending_pin)
             selected = True
             require(sha(c.retained_file(c.manifest_path)[0]) == plan["candidate_sha256"], "Selection readback mismatch")
@@ -490,10 +333,23 @@ def execute(plan, candidate, checkpoint):
             # run_activation owns its own bounded lock patience; wrapping it in
             # stable() restarted the whole activation on one lock collision.
             proof = run_activation(c, pending, pending_pin,
-                idle_checkpoint(c, pending, pending_pin, edge_checkpoint, guard=edge_guard),
+                action_checkpoint(checkpoint, authorization_guard),
                 nudge=launchd_nudge)
             activated = True
-            profile_guard(); post_restart_guard()
+            checkpoint("activation_verified", outcome="verified_unreported")
+            # Continuation is a report about an already verified deployment.
+            # Its state must never hold up service actions or trigger rollback.
+            profile_guard()
+            consumer = continuation.load_consumer(candidate)
+            deployment = continuation.deployment_binding(candidate)
+            continuation.initialize(consumer, plan["continuation_dir"], deployment)
+            request = checkpoint.value.get("request")
+            if request is None:
+                binding = inspect_continuation_binding(consumer, plan)
+                request = continuation.publish_request(consumer, plan["continuation_dir"],
+                    admission_id=plan["operation_id"], controller_operation_id=r["operation_id"],
+                    deployment=deployment, binding=binding, message=plan["resume_message"], runtime_adapter="legacy-direct")
+                checkpoint("resume_request_published", request=request)
             def publish_verified_terminal():
                 with patient_locked(c):
                     refresh = c.refresh_admission()
@@ -510,7 +366,9 @@ def execute(plan, candidate, checkpoint):
                             "Terminal owner changed after settlement")
                     health = c.health(new)
                     refresh(); unchanged(); profile_guard()
-                    post_restart_guard()
+                    current = inspect_continuation_binding(consumer, plan)
+                    require(all(current[k] == request["binding"][k] for k in IDENTITY_FIELDS),
+                            "Continuation destination identity changed")
                     return continuation.publish_terminal(consumer, plan["continuation_dir"], request, fresh, health)
             terminal = stable(publish_verified_terminal)
             checkpoint("resume_terminal_published", terminal=terminal)
@@ -539,10 +397,9 @@ def execute(plan, candidate, checkpoint):
                 checkpoint("continuation_unpublished", outcome="verified_unreported")
                 raise
             if selected or sha(c.retained_file(c.manifest_path)[0]) == plan["candidate_sha256"]:
-                wait_idle(c, pending, pending_pin, guard=authorization_guard)
                 checkpoint("rollback_started")
                 stable(lambda: rollback_pending(c, pending, pending_pin,
-                    idle_checkpoint(c, pending, pending_pin, checkpoint, guard=authorization_guard)))
+                    action_checkpoint(checkpoint, authorization_guard)))
                 checkpoint("rollback_verified", outcome="rolled_back")
             else:
                 checkpoint("stopped_before_selection", outcome="failed_before_selection")

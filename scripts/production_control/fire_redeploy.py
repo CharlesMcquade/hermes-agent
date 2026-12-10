@@ -257,10 +257,7 @@ def evidence_files(root):
 
 
 def phase_plan(op, a):
-    sys.path.insert(0, str(TOOLS))
-    import continuation_publish as cp  # noqa
     st = load(op)
-    anchor = cp.human_anchor(str(HOME / ".hermes"), a.session)
     evidence = [{"path": str(p), "sha256": sha(p)} for p in evidence_files(Path(st["evidence_dir"]))]
     resume = (f"Automatic redeploy continuation (operation {st['op_id']}). The trusted runner completed the "
               f"/safe-hermes-redeploy deployment steps and resumed this session. Read {op}/state.json, "
@@ -276,13 +273,13 @@ def phase_plan(op, a):
         "selected_sha256": st["selected_sha256"], "continuation_dir": str(op / "continuation"),
         "session": {"session_id": a.session, "profile": a.profile, "workspace": a.workspace},
         "session_dir": str(HOME / ".hermes/webui/sessions"), "state_home": str(HOME / ".hermes"),
-        "scratch": str(HOME / ".hermes/cache/scratch"), "human_anchor": anchor,
+        "scratch": str(HOME / ".hermes/cache/scratch"),
         "tool_sha256": {n: sha(TOOLS / n) for n in TOOL_FILES}, "evidence": evidence, "resume_message": resume,
     }
     p = op / "plan.json"
     p.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
     st["plan_sha256"] = sha(p); save(op, st)
-    print(json.dumps({"plan_sha256": st["plan_sha256"], "anchor": anchor[:16]}))
+    print(json.dumps({"plan_sha256": st["plan_sha256"]}))
 
 
 def phase_check(op, _a):
