@@ -105,25 +105,37 @@ def test_bionic_deb_stages_real_packages_without_host_execution(tmp_path, monkey
     assert get_package(name).verify(entry, TARGET)
 
 
-@pytest.mark.platforms("linux", arch="x86_64")
-def test_staged_binary_signing_requires_darwin_host_and_target(tmp_path, monkeypatch):
-    """Target gating is explicit; never execute codesign in these checks."""
+@pytest.mark.platforms("macos")
+def test_staged_binary_signing_requires_darwin_target(tmp_path, monkeypatch):
+    """Check target gating on its native host without executing codesign."""
     from pm import packages
 
     signed = []
     monkeypatch.setattr("hermes_cli.macos_signing.sign_managed_python", signed.append)
     binary = tmp_path / "python-not-executed"
-    binary.write_bytes(b"not executed")
-    monkeypatch.setattr(packages.sys, "platform", "darwin")
-    packages._sign_binary_for_target(binary, "darwin-arm64")
+    (tmp_path / "python.exe").write_bytes(b"not executed")
+    monkeypatch.setattr(packages._BionicDebArm, "stage", lambda *args: None)
+    package = packages.Python()
+    monkeypatch.setattr(package, "binary", lambda *_: binary)
+    package.stage(Store(tmp_path), tmp_path, "1.0", "darwin-arm64")
     assert signed == [binary]
     for target in ("linux-arm64", "linux-arm64-bionic", "win32-x64"):
-        packages._sign_binary_for_target(binary, target)
+        package.stage(Store(tmp_path), tmp_path, "1.0", target)
     assert signed == [binary]
 
-    monkeypatch.setattr(packages.sys, "platform", "linux")
-    packages._sign_binary_for_target(binary, "darwin-arm64")
-    assert signed == [binary]
+
+@pytest.mark.platforms("linux", arch="x86_64")
+def test_staged_darwin_binary_is_not_signed_on_linux(tmp_path, monkeypatch):
+    from pm import packages
+
+    signed = []
+    monkeypatch.setattr("hermes_cli.macos_signing.sign_managed_python", signed.append)
+    binary = tmp_path / "python-not-executed"
+    monkeypatch.setattr(packages._BionicDebArm, "stage", lambda *args: None)
+    package = packages.Python()
+    monkeypatch.setattr(package, "binary", lambda *_: binary)
+    package.stage(Store(tmp_path), tmp_path, "1.0", "darwin-arm64")
+    assert not signed
 
 
 @pytest.mark.platforms("linux")
