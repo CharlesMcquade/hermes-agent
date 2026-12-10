@@ -82,7 +82,8 @@ def atomic(path, value):
             os.fsync(directory)
         finally:
             os.close(directory)
-        require(raw(path) == data, "Checkpoint readback failed")
+        # Retry only the observation, never the already-committed write.
+        require(stable(lambda: raw(path)) == data, "Checkpoint readback failed")
     finally:
         if tmp.exists():
             tmp.unlink()

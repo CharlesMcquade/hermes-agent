@@ -225,6 +225,23 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(resumed.value['binding'], {'session_id': 's', 'profile': 'default', 'workspace': '/work'})
         self.assertEqual((self.root / 'state.json.writing').read_text(), 'partial')
 
+    def test_checkpoint_retries_only_readback_and_requires_exact_bytes(self):
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt), \
+                 patch.object(runner.os, 'replace', wraps=runner.os.replace) as replace, \
+                 patch.object(runner.time, 'sleep'), \
+                 patch.object(runner, 'raw', side_effect=[RuntimeError('Input changed during read'),
+                     b'wrong' if corrupt else b'{\n  "test": true\n}\n']) as read:
+                path = self.root / 'readback.json'
+                if corrupt:
+                    with self.assertRaisesRegex(RuntimeError, 'Checkpoint readback failed'):
+                        runner.atomic(path, {'test': True})
+                else:
+                    runner.atomic(path, {'test': True})
+                self.assertEqual(path.read_bytes(), b'{\n  "test": true\n}\n')
+                replace.assert_called_once()
+                self.assertEqual(read.call_count, 2)
+
     def test_existing_report_request_is_not_rebound(self):
         self.terminal_fixture()
         pinned = dict(self.consumer.inspect_binding.return_value, session_revision='published')
