@@ -380,6 +380,56 @@ def test_vertex_default_model_estimates_cached_usage(monkeypatch):
     assert result.amount_usd is not None and result.amount_usd > 0
 
 
+def test_copilot_route_uses_github_snapshot_not_model_vendor_rates(monkeypatch):
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_args, **_kwargs: {})
+    route = resolve_billing_route(
+        "gpt-6-luna", provider="copilot", base_url="https://api.githubcopilot.com"
+    )
+    entry = get_pricing_entry("gpt-6-luna", provider="copilot", base_url="https://api.githubcopilot.com")
+    cost = estimate_usage_cost(
+        "gpt-6-luna", CanonicalUsage(input_tokens=1000, output_tokens=1000),
+        provider="copilot", base_url="https://api.githubcopilot.com",
+    )
+
+    assert (route.provider, route.billing_mode) == ("copilot", "official_docs_snapshot")
+    assert entry is not None and entry.source_url == "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+    assert (entry.input_cost_per_million, entry.output_cost_per_million) == (Decimal("0.10"), Decimal("0.50"))
+    assert entry.tier_threshold_tokens == 272_000
+    assert cost.status == "estimated" and cost.amount_usd == Decimal("0.0006")
+
+
+@pytest.mark.parametrize(("model", "rates"), [
+    ("deepseek-ai/DeepSeek-V4.1-Flash-1017", ("0.30", "1.20", "0.006")),
+    ("deepseek-ai/DeepSeek-V4.1-Flash", ("0.13", "0.59", "0.002")),
+    ("zai-org/GLM-5.3-Flash", ("0.12", "0.38", "0.02")),
+])
+def test_coreweave_custom_wandb_host_uses_exact_forge_model_tariff(monkeypatch, model, rates):
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_args, **_kwargs: {})
+    route = resolve_billing_route(
+        model, provider="custom:wandb", base_url="https://api.inference.wandb.ai/v1"
+    )
+    entry = get_pricing_entry(
+        model, provider="custom:wandb", base_url="https://api.inference.wandb.ai/v1"
+    )
+
+    assert (route.provider, route.model, route.billing_mode) == ("coreweave", model, "official_docs_snapshot")
+    assert entry is not None
+    assert (str(entry.input_cost_per_million), str(entry.output_cost_per_million), str(entry.cache_read_cost_per_million)) == rates
+    assert entry.source_url == "https://www.coreweave.com/forge-pricing/inference-agents"
+
+
+def test_custom_wandb_name_on_unrelated_host_stays_unknown(monkeypatch):
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_args, **_kwargs: {})
+    result = estimate_usage_cost(
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        CanonicalUsage(input_tokens=1000, output_tokens=1000),
+        provider="custom:wandb", base_url="https://relay.example.net/v1",
+    )
+
+    assert result.status == "unknown"
+    assert result.amount_usd is None
+
+
 def test_curated_google_flash_models_resolve_official_snapshot_pricing(monkeypatch):
     """Every ``google/gemini-*-flash`` model curated for the OpenRouter and Nous
     pickers must also bill through the Google official-docs snapshot on the

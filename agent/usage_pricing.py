@@ -292,6 +292,78 @@ for _provider, _url, _version, _rows in _SNAPSHOTS:
             _OFFICIAL_DOCS_PRICING[(_provider, _model)] = _entry
 del _SNAPSHOTS, _provider, _url, _version, _rows, _models, _rates, _entry, _model
 
+# GitHub Copilot's own published AI-credit schedule (1 credit = $0.01) rather
+# than the underlying model vendor's direct API rates. Promotional rows with a
+# near-term expiry are intentionally omitted: this static snapshot has no
+# expiry guard, and unknown is safer than silently carrying an expired price.
+_COPILOT_PRICING_URL = "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+_COPILOT_RATE_ROWS = {
+    # model: (input, output, cached input, cache write, threshold, above-tier rates)
+    "gpt-5.3-codex": ("1.75", "14.00", "0.175", None, None, None),
+    "gpt-5.4-nano": ("0.20", "1.25", "0.02", None, None, None),
+    "gpt-5.6-luna": ("0.20", "1.20", "0.02", "0.25", 200_000, ("0.40", "1.80", "0.04", "0.50")),
+    "gpt-5.6-sol": ("4.00", "20.00", "0.40", "5.00", 272_000, ("8.00", "30.00", "0.80", "10.00")),
+    "gpt-6-astra": ("10.00", "50.00", "1.00", "12.50", 272_000, ("20.00", "75.00", "2.00", "25.00")),
+    "gpt-6-luna": ("0.10", "0.50", "0.01", "0.125", 272_000, ("0.20", "0.75", "0.02", "0.25")),
+    "gpt-6-sol": ("2.00", "10.00", "0.20", "2.50", 272_000, ("4.00", "15.00", "0.40", "5.00")),
+    "gpt-6.1-sol": ("2.00", "10.00", "0.10", "2.50", 272_000, ("4.00", "15.00", "0.20", "5.00")),
+    "gpt-6.1-terra": ("1.00", "5.00", "0.05", "1.25", 272_000, ("2.00", "7.50", "0.10", "2.50")),
+    "gpt-6.2-astra": ("8.00", "40.00", "0.40", "10.00", 272_000, ("16.00", "60.00", "0.80", "20.00")),
+    "gpt-6.2-sol": ("2.00", "10.00", "0.10", "2.50", 272_000, ("4.00", "15.00", "0.20", "5.00")),
+    "claude-haiku-4-5": ("1.00", "5.00", "0.10", "1.25", None, None),
+    "claude-haiku-5-5": ("0.10", "0.50", "0.01", "0.125", 100_000, ("0.50", "2.50", "0.05", "0.625")),
+    "claude-sonnet-4": ("3.00", "15.00", "0.30", "3.75", None, None),
+    "claude-sonnet-4-6": ("3.00", "15.00", "0.30", "3.75", None, None),
+    "claude-opus-4-8": ("5.00", "25.00", "0.50", "6.25", None, None),
+    "claude-opus-5-5": ("4.00", "20.00", "0.20", "5.00", None, None),
+    "claude-sonnet-5": ("2.00", "10.00", "0.20", "2.50", None, None),
+    "claude-sonnet-5-5": ("2.00", "10.00", "0.10", "2.50", None, None),
+    "claude-fable-5": ("10.00", "50.00", "1.00", "12.50", None, None),
+    "claude-fable-5-1": ("10.00", "50.00", "0.25", "12.50", None, None),
+    "claude-fable-5-2": ("8.00", "40.00", "0.20", "10.00", None, None),
+    "gemini-4-argon": ("4.00", "20.00", "0.20", None, None, None),
+    "gemini-4-carbon": ("4.00", "20.00", "0.20", None, None, None),
+    "gemini-4-hydrogen": ("1.50", "7.50", "0.075", None, None, None),
+    "gemini-4-neon": ("3.00", "15.00", "0.15", None, None, None),
+    "mai-code-1-1-flash": ("0.20", "1.20", "0.02", None, None, None),
+    "grok-4-5": ("2.00", "6.00", "0.50", None, 200_000, ("4.00", "12.00", "1.00", None)),
+    "grok-4-6": ("2.00", "6.00", "0.50", None, 200_000, ("4.00", "12.00", "1.00", None)),
+    "grok-4-7": ("2.00", "6.00", "0.50", None, 200_000, ("4.00", "12.00", "1.00", None)),
+    "kimi-k3": ("3.00", "15.00", "0.30", None, None, None),
+}
+for _slug, (_inp, _out, _read, _write, _threshold, _above) in _COPILOT_RATE_ROWS.items():
+    _tier_rates = {}
+    if _threshold is not None and _above is not None:
+        _tier_rates = {
+            "tier_threshold_tokens": _threshold,
+            "input_cost_per_million_above": Decimal(_above[0]),
+            "output_cost_per_million_above": Decimal(_above[1]),
+            "cache_read_cost_per_million_above": Decimal(_above[2]),
+            "cache_write_cost_per_million_above": Decimal(_above[3]) if _above[3] is not None else None,
+        }
+    _OFFICIAL_DOCS_PRICING[("copilot", _slug)] = _snap(
+        _inp, _out, _read, _write,
+        version="github-copilot-pricing-2026-12-09", url=_COPILOT_PRICING_URL, **_tier_rates,
+    )
+del _COPILOT_RATE_ROWS, _slug, _inp, _out, _read, _write, _threshold, _above, _tier_rates
+
+# The W&B-compatible endpoint is CoreWeave Forge, so use CoreWeave's exact
+# hosted-model tariff—not the underlying model publisher's price. Keep the
+# full namespaced IDs because that is what the provider catalog/API returns.
+# Forge lists the 1017 variant separately from DeepSeek V4.1 Flash; do not
+# inherit the sibling's lower rate for the configured default model.
+_COREWEAVE_FORGE_URL = "https://www.coreweave.com/forge-pricing/inference-agents"
+for _slug, (_inp, _out, _read) in {
+    "deepseek-ai/deepseek-v4.1-flash-1017": ("0.30", "1.20", "0.006"),
+    "deepseek-ai/deepseek-v4.1-flash": ("0.13", "0.59", "0.002"),
+    "zai-org/glm-5.3-flash": ("0.12", "0.38", "0.02"),
+}.items():
+    _OFFICIAL_DOCS_PRICING[("coreweave", _slug)] = _snap(
+        _inp, _out, _read, url=_COREWEAVE_FORGE_URL,
+        version="coreweave-forge-pricing-2026-12-09",
+    )
+del _slug, _inp, _out, _read
+
 # GPT-6 Astra uses whole-request pricing above the 272K prompt tier.  Keep this
 # account-gated model out of generic static catalogs, but retain published billing
 # metadata for an explicitly selected route.
@@ -512,6 +584,19 @@ def resolve_billing_route(
         return BillingRoute(provider="openrouter", model=model, base_url=url, billing_mode="official_models_api")
     if provider_name == "nous" or host("inference-api.nousresearch.com"):
         return BillingRoute(provider="nous", model=model, base_url=base_url or _NOUS_DEFAULT_BASE_URL, billing_mode="official_models_api")
+    route_host = base_url_hostname(url)
+    copilot_host = route_host == "api.githubcopilot.com" or route_host.endswith(".githubcopilot.com")
+    if copilot_host or (
+        provider_name in {"copilot", "github-copilot"}
+        and (not route_host or copilot_host)
+    ):
+        return BillingRoute(provider="copilot", model=model, base_url=url, billing_mode="official_docs_snapshot")
+    coreweave_host = route_host == "api.inference.wandb.ai"
+    if coreweave_host or (
+        provider_name in {"wandb", "coreweave", "coreweave-inference"}
+        and (not route_host or coreweave_host)
+    ):
+        return BillingRoute(provider="coreweave", model=model, base_url=url, billing_mode="official_docs_snapshot")
     snapshot_provider = _SNAPSHOT_PROVIDER_ALIASES.get(provider_name)
     if snapshot_provider is None:
         if (
@@ -563,9 +648,23 @@ def _normalize_anthropic_model_name(model: str) -> str:
     return re.sub(r"(\d+)\.(\d+)", r"\1-\2", _strip_prefix(model.lower().strip(), ("anthropic/",)))
 
 
+def _normalize_copilot_model_name(model: str) -> str:
+    """Normalize Copilot catalog family prefixes and dotted vendor model versions."""
+    name = _strip_prefix(model.lower().strip(), (
+        "anthropic/", "openai/", "google/", "microsoft/", "xai/", "moonshot/", "github-copilot/",
+    ))
+    if name.startswith(("claude-", "gemini-", "grok-", "mai-code-")):
+        name = re.sub(r"(\d+)\.(\d+)", r"\1-\2", name)
+    return name
+
+
 # Anthropic dot-notation (opus-4.7) and Bedrock region-prefixed ids need
 # normalizing before a second lookup.
-_MODEL_NORMALIZERS = {"anthropic": _normalize_anthropic_model_name, "bedrock": _normalize_bedrock_model_name}
+_MODEL_NORMALIZERS = {
+    "anthropic": _normalize_anthropic_model_name,
+    "bedrock": _normalize_bedrock_model_name,
+    "copilot": _normalize_copilot_model_name,
+}
 
 
 def _lookup_official_docs_pricing(route: BillingRoute) -> Optional[PricingEntry]:
