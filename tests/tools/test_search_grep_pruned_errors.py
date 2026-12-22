@@ -3,7 +3,7 @@
 import pytest
 
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 
 @pytest.mark.platforms("posix")
@@ -14,7 +14,8 @@ def test_pruned_grep_preserves_regex_error_and_literal_root(tmp_path, monkeypatc
     ops = ShellFileOperations(LocalEnvironment(cwd=str(root)), cwd=str(root))
     # Force grep and the pruned find lane; the literal directory is exercise for
     # shell quoting as well as the stderr-through-stdout error contract.
-    monkeypatch.setattr(ops, "_has_command", lambda command: command == "grep")
+    # (Engine selection reads the shell capability probe since the Searcher refactor.)
+    monkeypatch.setattr(ops.shell, "has_command", lambda command, cwd=None: command == "grep")
 
     matched = ops.search("needle", path=str(root), target="content")
     assert matched.error is None

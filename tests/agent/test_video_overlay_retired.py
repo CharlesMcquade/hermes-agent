@@ -81,21 +81,26 @@ def test_no_gateway_video_enrichment_hooks():
     assert "video_input_mode" not in inbound_src
 
 
-def test_video_input_mode_default_removed():
-    """The overlay's agent.video_input_mode default is gone from DEFAULT_CONFIG."""
+def test_auxiliary_video_overlay_default_removed():
+    """The retired overlay's auxiliary.video task default is gone from DEFAULT_CONFIG.
+
+    (``agent.video_input_mode`` is upstream's own native media-input setting now,
+    so only the fork's auxiliary.video task default is checked here.)
+    """
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
-    assert "video_input_mode" not in DEFAULT_CONFIG.get("agent", {})
+    assert "video" not in DEFAULT_CONFIG.get("auxiliary", {})
 
 
 def test_no_source_consumer_of_legacy_video_overlay_config_keys():
-    """No runtime source reads auxiliary.video or agent.video_input_mode.
+    """No runtime source reads auxiliary.video or dispatches a dedicated aux video task.
 
     Source-scan non-reintroduction guard (shared-safety assertion replacing the
     retired overlay tests): a fork re-entry of the dedicated video task would
-    re-add a consumer here.
+    re-add a consumer here. ``agent.video_input_mode`` is excluded: it is
+    upstream's native media-input setting (``agent/media_input.py``), not the
+    retired overlay.
     """
-    legacy_tokens = ("video_input_mode", '"video"', "'video'")
     forbidden_aux_video = ('_cfg_auxiliary("video"', '"auxiliary", "video"')
     scan_roots = ["gateway", "agent", "tools", "hermes_cli"]
     for root in scan_roots:
@@ -105,10 +110,6 @@ def test_no_source_consumer_of_legacy_video_overlay_config_keys():
                 assert token not in text, f"{path} reads auxiliary.video ({token})"
             if "video_gen" in path.name or "video_gen" in str(path):
                 continue  # unrelated upstream video-generation tools
-            if "video_input_mode" in text:
-                raise AssertionError(
-                    f"{path} consumes overlay key agent.video_input_mode"
-                )
             for token in ('"video"', "'video'"):
                 if token in text and ("auxiliary" in text and "task" in text):
                     # possible dedicated-task reference; require explicit
@@ -185,5 +186,6 @@ def test_legacy_aux_video_config_merges_without_error_and_is_inert():
     # Legacy values are preserved (readable for reporting), not dropped.
     assert merged["auxiliary"]["video"]["model"] == "legacy-video-model"
     assert merged["agent"]["video_input_mode"] == "text"
-    # But the overlay default is gone: fresh installs don't get the key.
-    assert "video_input_mode" not in DEFAULT_CONFIG["agent"]
+    # The retired overlay's auxiliary.video task default is not re-introduced;
+    # agent.video_input_mode is upstream's native media-input key now.
+    assert "video" not in DEFAULT_CONFIG.get("auxiliary", {})
