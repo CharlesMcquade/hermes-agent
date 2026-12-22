@@ -39,7 +39,7 @@ CONTROLS = BASE / "control-refresh-versions/verity-startup-stable-v3"
 CONTROL_REFRESH = "096575e8b5d51ed83fd0bc9f765e03e5a7f59c41ff079f23eee2b191f60f2c5f"
 OPS_ROOT = HOME / "hermes-dev/redeploy"
 DEFAULT_REFS = {"webui": "fork/master", "agent": "fork/main"}  # fork mainlines
-DEFAULT_DRIFT = "browser-harness,pillow-heif,resvg-py,tomli-w"  # reviewed 2026-11-12 (r20b)
+DEFAULT_DRIFT = "browser-harness,pillow-heif,resvg-py,tomli-w,qrcode,quickjs-ng"  # reviewed 2026-11-12 (r20b); +qrcode,quickjs-ng 2026-12-22 (both pyproject python_version>=3.14 marker-gated; lazy imports: telegram_managed_bot qrcode, computer_use program_worker/program quickjs-ng)
 TOOL_FILES = ["safe_redeploy.py", "continuation_publish.py", "safe_pending_activation.py",
               "safe_pending_retirement.py", "activate_pending.py", "select_for_user_restart.py",
               "candidate_canary.py"]
