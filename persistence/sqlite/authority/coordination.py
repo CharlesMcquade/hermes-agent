@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Literal, Optional
 
 from persistence import (
@@ -21,13 +21,14 @@ from persistence import (
 )
 from persistence.core.errors import HandoffUnsettled
 from persistence.sqlite._state.write import write_site, writer_mutex_until
+from persistence.authority import coordination as coordination_spec
 from persistence.authority.coordination import (
     COMPLETION_DELIVERIES, DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_FAILURE_WINDOW_SECONDS,
-    DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_MAX_DURABLE_PENDING, DELEGATION_MAX_RETAINED_TERMINAL,
+    DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_MAX_RETAINED_TERMINAL,
     DELEGATION_ORPHAN_STALE_SECONDS, DELEGATION_REPLAY_MAX_AGE_SECONDS, DELEGATION_RETENTION_SECONDS,
     TURN_LEASE_SWEEP_GRACE_SECONDS, DelegationRecord, DelegationRecovery, DeliveryState, FinishedDelegationRow,
     HandoffState, HandoffStatus, InflightDelegation, OrphanCompletion, OwnerStamp, PendingCompletion, PendingHandoff,
-    RecordedOwner,
+    RecordedOwner, cancelled_delegation_payload,
 )
 from persistence.authority.subagents import SubagentLimits, SubagentRecovery
 from process_identity import holder_process_is_dead
@@ -36,9 +37,10 @@ from .._backend import SQLiteStore, register_repository, translated
 from ..conversation._store.compression import _session_turn_lease_key_on_conn
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._delivery_ledger import LEDGER_PATIENCE_S, DeliveryObligationVerbs
-from .subagents import KEEP_WAITING_UNITS_SQL, SubagentLedgerVerbs, recover_subagents
+from ..gateway._hosted_rooms_common import table_exists
+from .subagents import KEEP_PROTECTED_ROUTES_SQL, SubagentLedgerVerbs, recover_subagents
 
-__all__ = ["SQLiteCoordinationRepository"]
+__all__ = ["SQLiteCoordinationRepository", "reserve_report_slot"]
 
 # The log records keep main's logger names: the store's and the delegation tool's.
 logger = logging.getLogger("hermes_state")
@@ -89,7 +91,47 @@ def _claim_lease_row(conn, table: str, key_col: str, key: str, holder: str, now:
     return owner is not None and owner["holder"] == holder, reclaimed_holder
 
 
-# The in-memory offer of each returned completion stays with the caller.
+def reserve_report_slot(conn, delegation_ids: Collection[str]) -> None:
+    """Refuse ``delegation_capacity`` unless the outstanding report promises (``pending`` rows: running reservations
+    and finished, undelivered completions, claimed or not) other than ``delegation_ids``' own leave a slot for each
+    of them under ``DELEGATION_MAX_DURABLE_PENDING``; runs on the dispatch's own write so two dispatches cannot share
+    the last slot, and a split call reserves all its units or none. Only exact-parent enrolled unresolved quiet
+    triage (pending, claimed, or settled-to-wake) is exempt; it already has a parent-owned successor."""
+    ids = list(delegation_ids)
+    outstanding = conn.execute(f"""SELECT COUNT(*) FROM async_delegations
+        WHERE delivery_state='pending' AND delegation_id NOT IN ({','.join('?' * len(ids))})
+          AND NOT EXISTS (SELECT 1 FROM async_delegation_triage t
+              WHERE t.delegation_id=async_delegations.delegation_id
+                AND t.parent_session_id=async_delegations.parent_session_id
+                AND (t.triage_state IN ('pending','claimed')
+                     OR (t.triage_state='settled' AND t.decision='wake')))""", ids).fetchone()[0]
+    # Looked up on the spec module, not imported by name: the reference backends read the same attribute, so a
+    # test shrinks the cap for every backend in one place.
+    if outstanding + len(ids) > coordination_spec.DELEGATION_MAX_DURABLE_PENDING:
+        raise AuthorityRefusal("delegation_capacity", field="outstanding_reports",
+                               detail=f"{outstanding} child reports are still owed")
+
+
+def _completion_payload(conn, delegation_id, event, result, delivery, cancelled_error=None):
+    """Resolve delivery under the same write lock as the outcome, including for a stale boot plan."""
+    row = conn.execute("SELECT delivery_state FROM async_delegations WHERE delegation_id=?", (delegation_id,)).fetchone()
+    if row and row[0] == DeliveryState.DROPPED:
+        delivery = DeliveryState.DROPPED
+        event, result = cancelled_delegation_payload(event, result, cancelled_error)
+    return json.dumps(event), json.dumps(result), delivery
+
+
+# An expired row under a live claim is left to its claimant; a row inside the window is returned even while
+# claimed, because its copy needs the startup marker for the TUI ownership check.
+_STARTUP_REPLAY_SQL = """state != 'running' AND delivery_state='pending' AND event_json IS NOT NULL
+    AND (delivery_claim IS NULL OR delivery_claimed_at IS NULL OR delivery_claimed_at < :stale_before
+         OR :now - COALESCE(NULLIF(completed_at, 0), NULLIF(dispatched_at, 0), :now) <= :max_age)"""
+
+
+def _startup_replay_params(now: float) -> dict[str, float]:
+    return {"stale_before": now - DELEGATION_CLAIM_STALE_SECONDS, "now": now, "max_age": DELEGATION_REPLAY_MAX_AGE_SECONDS}
+
+
 def _replay_pending(conn, rows, now: float) -> tuple[PendingCompletion, ...]:
     """Each pending ``(delegation_id, event_json, completed_at, dispatched_at)`` row as a completion to offer, or
     terminally dropped past ``DELEGATION_REPLAY_MAX_AGE_SECONDS``."""
@@ -141,6 +183,22 @@ def _exhausted_warning(delegation_id: str) -> None:
                                delegation_id, DELEGATION_MAX_DELIVERY_ATTEMPTS)
 
 
+def _claim_pending_delivery(conn, delegation_id: str, claim_id: str, attempts: int, now: float) -> bool:
+    spent = attempts >= DELEGATION_MAX_DELIVERY_ATTEMPTS
+    if spent:
+        values = (DeliveryState.DROPPED, None, None, attempts)
+    else:
+        values = (DeliveryState.PENDING, claim_id, now, attempts + 1)
+    changed = conn.execute("""UPDATE async_delegations SET delivery_state=?, delivery_claim=?,
+                  delivery_claimed_at=?, delivery_attempts=?, updated_at=?
+           WHERE delegation_id=? AND delivery_state='pending'
+             AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
+        (*values, now, delegation_id, now - DELEGATION_CLAIM_STALE_SECONDS)).rowcount
+    if changed and spent:
+        _exhausted_warning(delegation_id)
+    return changed == 1 and not spent
+
+
 class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs):
     """Compression lock, turn lease, hygiene streak, handoffs and the two ledgers of the bound profile's
     ``state.db``, the delegation ledger with its subagent records. The ledger verbs run through the registered writer
@@ -156,6 +214,11 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
     def _ledger_read(self, read):
         """``read(conn)`` on a read connection with the ledgers' lock wait."""
         with self._store.holder()._read_ctx_with_timeout(LEDGER_PATIENCE_S) as conn:
+            return read(conn)
+
+    def _ledger_probe_read(self, read):
+        """``read(conn)`` on a read connection keeping the handle's own lock wait (no table setup)."""
+        with self._store.holder()._read_ctx() as conn:
             return read(conn)
 
     def _ledger_setup(self, step) -> None:
@@ -343,6 +406,15 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             logger.warning("list_active_turn_lease_ids failed; returning empty set", exc_info=True)
             return ()
 
+    def list_unexpired_turn_lease_holders(self, *, now: float) -> Optional[tuple[str, ...]]:
+        def _read(conn):
+            if not table_exists(conn, "session_turn_leases"):
+                return None
+            return conn.execute("SELECT holder FROM session_turn_leases WHERE expires_at > ?", (now,)).fetchall()
+        with translated():
+            rows = self._ledger_probe_read(_read)
+        return None if rows is None else tuple(holder for (holder,) in rows)
+
     # ── hygiene streak ──────────────────────────────────────────────────────
 
     def increment_hygiene_failure_streak(self, *, session_key: str) -> int:
@@ -462,41 +534,42 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
 
     # ── delegation ledger ───────────────────────────────────────────────────
 
-    # A dispatch replaces any earlier row of its id: running, its delivery pending, no attempts spent.
     def record_delegation_dispatch(self, *, delegation_id: DelegationId, origin_session: str,
                                    origin_ui_session_id: str, parent_session_id: Optional[SessionId],
                                    dispatched_at: float, owner: OwnerStamp, task: JsonValue,
-                                   origin_session_id: str = '') -> None:
+                                   origin_session_id: str = '',
+                                   siblings: Sequence[tuple[DelegationId, JsonValue]] = ()) -> None:
         now = time.time()
+        rows = [(did, origin_session, origin_ui_session_id, parent_session_id, dispatched_at, now,
+                 owner.pid, owner.started_at, json.dumps(payload), origin_session_id)
+                for did, payload in ((delegation_id, task), *siblings)]
+
         def _do(conn):
-            conn.execute("""INSERT OR REPLACE INTO async_delegations
+            reserve_report_slot(conn, [row[0] for row in rows])
+            inserted = conn.executemany("""INSERT INTO async_delegations
                    (delegation_id, origin_session, origin_ui_session_id,
                     parent_session_id, state, dispatched_at, updated_at,
                     delivery_state, delivery_attempts, owner_pid,
                     owner_started_at, task_json, origin_session_id)
-                   VALUES (?, ?, ?, ?, 'running', ?, ?, 'pending', 0, ?, ?, ?, ?)""",
-                (delegation_id, origin_session, origin_ui_session_id,
-                 parent_session_id, dispatched_at, now, owner.pid, owner.started_at,
-                 json.dumps(task), origin_session_id))
+                   VALUES (?, ?, ?, ?, 'running', ?, ?, 'pending', 0, ?, ?, ?, ?)
+                   ON CONFLICT(delegation_id) DO NOTHING""", rows)
+            if inserted.rowcount != len(rows):
+                raise AuthorityRefusal("admission_conflict", field="delegation_id")
         with translated():
             self._ledger_write(_do)
 
     def prune_delegation_ledger(self) -> None:
-        """Apply the shared terminal retention and pending-history bounds.
+        """Bound acknowledged history without deleting outstanding or inspectable quiet results.
 
-        Units still owed child resumes keep the canonical terminal-cap exception;
-        that does not turn into a blanket pending-cap exemption.
+        Outstanding reports are capped atomically at dispatch, not deleted to make room.
+        Child resume/report routes retain upstream's protected-route exception.
         """
         cutoff = time.time() - DELEGATION_RETENTION_SECONDS
 
         def _do(conn):
             _prune_delegation_ledger_rows(
-                conn,
-                cutoff=cutoff,
-                max_retained_terminal=DELEGATION_MAX_RETAINED_TERMINAL,
-                max_durable_pending=DELEGATION_MAX_DURABLE_PENDING,
+                conn, cutoff=cutoff, max_retained_terminal=DELEGATION_MAX_RETAINED_TERMINAL,
             )
-
         with translated():
             self._ledger_write(_do)
 
@@ -504,36 +577,37 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
     # (every child of the unit waits on a promised automatic resume) is recorded but never offered.
     def record_delegation_completion(self, *, delegation_id: DelegationId, state: str, completed_at: float,
                                      event: JsonValue, result: JsonValue,
-                                     delivery: Literal["pending", "delivered"] = "pending") -> None:
+                                     delivery: Literal["pending", "delivered"] = "pending") -> Optional[DeliveryState]:
         if delivery not in COMPLETION_DELIVERIES:
             raise AuthorityRefusal("invalid_params", field="delivery")
         now = time.time()
         def _do(conn):
-            conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
+            payload = _completion_payload(conn, delegation_id, event, result, delivery)
+            cursor = conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
                    event_json=?, result_json=?, delivery_state=?
-                   WHERE delegation_id=?""",
-                (state, completed_at, now,
-                 json.dumps(event), json.dumps(result), delivery, delegation_id))
+                   WHERE delegation_id=?""", (state, completed_at, now, *payload, delegation_id))
+            return DeliveryState(payload[2]) if cursor.rowcount else None
         with translated():
-            self._ledger_write(_do)
+            return self._ledger_write(_do)
 
-    def record_unit_child(self, *, delegation_id: DelegationId, entry: Mapping[str, JsonValue]) -> None:
+    def record_unit_child(self, *, delegation_id: DelegationId, entry: Mapping[str, JsonValue]) -> Optional[DeliveryState]:
         """Merge one finished child of a still-running unit into the stored partial by ``task_index``; the caller
         redacts ``entry``, and the stored partial holds only entries redacted that way."""
         if not isinstance(entry, Mapping):
             raise AuthorityRefusal("invalid_params", field="entry")
         def _do(conn):
-            row = conn.execute("SELECT result_json FROM async_delegations WHERE delegation_id=? AND state='running'",
+            row = conn.execute("SELECT result_json, delivery_state FROM async_delegations WHERE delegation_id=? AND state='running'",
                                (delegation_id,)).fetchone()
             if row is None:
-                return
+                return None
             partial = json.loads(row[0] or "{}") or {}
             results = [r for r in partial.get("results") or [] if r.get("task_index") != entry.get("task_index")]
             results.append(dict(entry))
             conn.execute("UPDATE async_delegations SET result_json=?, updated_at=? WHERE delegation_id=? AND state='running'",
                          (json.dumps({"results": results, "partial": True}), time.time(), delegation_id))
+            return DeliveryState(row[1])
         with translated():
-            self._ledger_write(_do)
+            return self._ledger_write(_do)
 
     # Each recovery lands only while its row keeps the state and ``updated_at`` the caller read, after the subagent
     # records still held by their dead owners; the caller probes owners and builds each record and event outside the
@@ -549,22 +623,21 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                 cursor = conn.execute("""UPDATE async_delegations SET state='unknown', completed_at=?,
                        updated_at=?, event_json=?, result_json=?, delivery_state=?
                        WHERE delegation_id=? AND state=? AND updated_at=?""",
-                    (recovery.completed_at, now, json.dumps(recovery.event), json.dumps(recovery.result),
-                     recovery.delivery, recovery.delegation_id, recovery.expected_state,
-                     recovery.expected_updated_at))
+                    (recovery.completed_at, now,
+                     *_completion_payload(conn, recovery.delegation_id, recovery.event, recovery.result,
+                                          recovery.delivery, recovery.cancelled_error),
+                     recovery.delegation_id, recovery.expected_state, recovery.expected_updated_at))
                 recovered += cursor.rowcount
             return recovered
         with translated():
             return self._ledger_write(_do)
 
-    # Every finished, undelivered completion to replay, oldest first; one past the replay age cap is dropped.
     def take_replayable_completions(self) -> tuple[PendingCompletion, ...]:
         now = time.time()
         def _do(conn):
-            rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at
-                   FROM async_delegations
-                   WHERE state != 'running' AND delivery_state='pending' AND event_json IS NOT NULL
-                   ORDER BY completed_at, delegation_id""").fetchall()
+            rows = conn.execute(f"""SELECT delegation_id, event_json, completed_at, dispatched_at
+                   FROM async_delegations WHERE {_STARTUP_REPLAY_SQL}
+                   ORDER BY completed_at, delegation_id""", _startup_replay_params(now)).fetchall()
             return _replay_pending(conn, rows, now)
         with translated():
             return self._ledger_write(_do)
@@ -613,20 +686,14 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             """UPDATE async_delegations SET delivery_state='delivered', delivered_at=?, updated_at=?
                WHERE delegation_id=? AND delivery_state!='delivered'""", (now, now, delegation_id))
 
-    # Claim a pending completion for delivery (a stale claim is taken over); each claim spends one attempt.
     def claim_delivery(self, *, delegation_id: DelegationId, claim_id: str) -> bool:
         now = time.time()
         def _do(conn):
             row = conn.execute(
-                "SELECT delivery_state FROM async_delegations WHERE delegation_id=?", (delegation_id,)).fetchone()
+                "SELECT delivery_attempts FROM async_delegations WHERE delegation_id=?", (delegation_id,)).fetchone()
             if row is None:
                 return True  # legacy event created before durable dispatch
-            cur = conn.execute("""UPDATE async_delegations SET delivery_claim=?, delivery_claimed_at=?,
-                          delivery_attempts=delivery_attempts+1, updated_at=?
-                   WHERE delegation_id=? AND delivery_state='pending'
-                     AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
-                (claim_id, now, now, delegation_id, now - DELEGATION_CLAIM_STALE_SECONDS))
-            return cur.rowcount == 1
+            return _claim_pending_delivery(conn, delegation_id, claim_id, row[0], now)
         with translated():
             return self._ledger_write(_do)
 
@@ -698,9 +765,11 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             return self._ledger_write(_do)
 
     # The cleanup of a dispatch whose submit was never scheduled.
-    def delete_unscheduled_delegation(self, *, delegation_id: DelegationId) -> None:
+    def delete_unscheduled_delegation(self, *, delegation_id: DelegationId, registration_id: str) -> None:
         def _do(conn):
-            conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
+            conn.execute("""DELETE FROM async_delegations WHERE delegation_id=? AND state='running'
+                            AND owner_execution_id IS NULL AND result_json IS NULL
+                            AND json_extract(task_json, '$.registration_id')=?""", (delegation_id, registration_id))
         with translated():
             self._ledger_write(_do)
 
@@ -759,11 +828,20 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             for (delegation_id, session_key, origin_ui, parent_id, dispatched_at, pid, started, task_json, origin_sid,
                  result_json, last_state, updated_at) in rows)
 
+    def list_active_delegation_owners(self) -> Optional[tuple[RecordedOwner, ...]]:
+        def _read(conn):
+            if not table_exists(conn, "async_delegations"):
+                return None
+            return conn.execute("""SELECT owner_pid, owner_started_at FROM async_delegations
+                   WHERE state IN ('running', 'stalling', 'finalizing')""").fetchall()
+        with translated():
+            rows = self._ledger_probe_read(_read)
+        return None if rows is None else tuple(RecordedOwner(pid=pid, started_at=started) for pid, started in rows)
+
     def has_replayable_completions(self) -> bool:
         def _read(conn):
-            return conn.execute("""SELECT 1 FROM async_delegations
-                   WHERE state != 'running' AND delivery_state='pending' AND event_json IS NOT NULL
-                   LIMIT 1""").fetchone()
+            return conn.execute(f"SELECT 1 FROM async_delegations WHERE {_STARTUP_REPLAY_SQL} LIMIT 1",
+                                _startup_replay_params(time.time())).fetchone()
         with translated():
             return self._ledger_read(_read) is not None
 
@@ -840,88 +918,35 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                                  dispatched_at=row[2])
 
 
-def _prune_delegation_ledger_rows(
-    conn,
-    *,
-    cutoff: float,
-    max_retained_terminal: int,
-    max_durable_pending: int,
-) -> None:
-    """Prune both driver paths under the same history and quiet-triage rules.
+def _prune_delegation_ledger_rows(conn, *, cutoff: float, max_retained_terminal: int) -> None:
+    """Prune acknowledged results in the caller's ledger transaction.
 
-    The caller supplies its already-authorized write transaction. Capacity deletes
-    cover delivered and ordinary pending terminal rows. Dropped/suppressed results
-    remain inspectable, and unresolved quiet triage protects pending parents from
-    capacity deletion. Acknowledged deliveries remain disposable even when a stale
-    triage row remains. Units owed child resumes follow the repository's canonical
-    terminal-cap exception, but not a blanket pending-cap exception.
+    Pending rows are promises, bounded at admission rather than deleted here. Dropped
+    and suppressed outcomes remain inspectable under the fork's result-lifetime contract.
+    Delete a result's triage only when its result is actually disposable: protected
+    child routes must keep both records, even after the delivery retention deadline.
     """
-    keep = KEEP_WAITING_UNITS_SQL
-    # Awake-work cleanup, an active claim, or a settled decision to wake means the
-    # pending quiet result still has a successor. Other triage is already resolved.
-    unprotected_triage = """NOT EXISTS (
-        SELECT 1 FROM async_delegation_triage t
-        WHERE t.delegation_id=async_delegations.delegation_id
-          AND (t.triage_state IN ('pending','claimed')
-               OR (t.triage_state='settled' AND t.decision='wake')))"""
-    # Age retention continues to expire only acknowledged deliveries. Pending,
-    # dropped, and explicitly suppressed results are not expired by this step.
+    keep = KEEP_PROTECTED_ROUTES_SQL
     conn.execute("""DELETE FROM async_delegation_triage WHERE NOT EXISTS
         (SELECT 1 FROM async_delegations d WHERE d.delegation_id=async_delegation_triage.delegation_id)""")
-    conn.execute("""DELETE FROM async_delegation_triage WHERE delegation_id IN
-        (SELECT delegation_id FROM async_delegations
-         WHERE delivery_state='delivered' AND updated_at < ?)""", (cutoff,))
-    conn.execute(
-        "DELETE FROM async_delegations WHERE delivery_state='delivered' AND updated_at < ?" + keep,
-        (cutoff,),
-    )
+    expired = "delivery_state='delivered' AND updated_at < ?" + keep
+    conn.execute(f"""DELETE FROM async_delegation_triage WHERE delegation_id IN
+        (SELECT delegation_id FROM async_delegations WHERE {expired})""", (cutoff,))
+    conn.execute("DELETE FROM async_delegations WHERE " + expired, (cutoff,))
 
-    # The normal upstream history bound includes ordinary pending terminal rows;
-    # the fork's unresolved pending quiet records are additional retained history.
-    # Dropped/suppressed results stay inspectable, as required by their setter APIs.
-    disposable_terminal = (
-        "state!='running' AND (delivery_state='delivered' OR "
-        f"(delivery_state='pending' AND {unprotected_triage})){keep}"
-    )
-    history_count = conn.execute(
-        f"SELECT COUNT(*) FROM async_delegations WHERE {disposable_terminal}"
-    ).fetchone()[0]
-    if history_count > max_retained_terminal:
-        excess = history_count - max_retained_terminal
-        selection = f"""SELECT delegation_id FROM async_delegations
-            WHERE {disposable_terminal}
-            ORDER BY CASE delivery_state WHEN 'delivered' THEN 0 ELSE 1 END,
-                     updated_at ASC, delegation_id ASC LIMIT ?"""
-        conn.execute(
-            f"DELETE FROM async_delegation_triage WHERE delegation_id IN ({selection})",
-            (excess,),
-        )
-        conn.execute(
-            f"DELETE FROM async_delegations WHERE delegation_id IN ({selection})",
-            (excess,),
-        )
-
-    # Preserve the ordinary upstream pending cap. Only parent-enrolled unresolved
-    # quiet triage is exempt; the waiting-unit terminal exception does not apply.
-    pending_predicate = (
-        "state!='running' AND delivery_state='pending' AND " + unprotected_triage
-    )
-    pending_count = conn.execute(
-        f"SELECT COUNT(*) FROM async_delegations WHERE {pending_predicate}"
-    ).fetchone()[0]
-    if pending_count > max_durable_pending:
-        excess = pending_count - max_durable_pending
-        selection = f"""SELECT delegation_id FROM async_delegations
-            WHERE {pending_predicate}
+    disposable = "state!='running' AND delivery_state='delivered'" + keep
+    # Keep upstream's settled-history accounting and delivered-first ordering.
+    # Dropped rows consume history, but the fork guarantees they stay inspectable
+    # even when dropped outcomes alone exceed the nominal history bound.
+    settled = "state!='running' AND delivery_state IN ('delivered','dropped')" + keep
+    count = conn.execute("SELECT COUNT(*) FROM async_delegations WHERE " + settled).fetchone()[0]
+    if count > max_retained_terminal:
+        selection = f"""SELECT delegation_id FROM async_delegations WHERE {disposable}
             ORDER BY updated_at ASC, delegation_id ASC LIMIT ?"""
-        conn.execute(
-            f"DELETE FROM async_delegation_triage WHERE delegation_id IN ({selection})",
-            (excess,),
-        )
-        conn.execute(
-            f"DELETE FROM async_delegations WHERE delegation_id IN ({selection})",
-            (excess,),
-        )
-
+        # Freeze the selected IDs before removing their triage rows, so a change in
+        # triage protection cannot change the second statement's selected cohort.
+        ids = [row[0] for row in conn.execute(selection, (count - max_retained_terminal,))]
+        conn.executemany("DELETE FROM async_delegation_triage WHERE delegation_id=?", [(did,) for did in ids])
+        conn.executemany("DELETE FROM async_delegations WHERE delegation_id=?", [(did,) for did in ids])
 
 register_repository("coordination", SQLiteCoordinationRepository, {"transactional_claims": True})

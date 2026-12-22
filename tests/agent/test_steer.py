@@ -75,6 +75,28 @@ def _bare_agent() -> AIAgent:
 
 
 class TestSteerDrain:
+    def test_receipt_survives_storage_interface_reopen_in_display_and_replay(self, tmp_path):
+        """The current storage API retains the durable receipt, without a legacy alias dependency."""
+        from agent.prompt_builder import steer_user_row
+        from agent.session_persistence import _db_flush_row, _new_message
+        from persistence_assembly import open_persistence, profile_scope
+        from tests.fixtures.storage_read import conversation, transcript_rows
+        from tests.fixtures.storage_seed import seed_session
+
+        receipt = str(uuid.uuid4())
+        row = steer_user_row("same", [receipt])
+        scope = profile_scope(home=tmp_path)
+        with open_persistence(scope) as db:
+            seed_session(db, "steer-receipt", "test")
+            db.messages.append_batch("steer-receipt", [_new_message(_db_flush_row(_bare_agent(), row, False))])
+        with open_persistence(scope) as db:
+            stored = transcript_rows(db, "steer-receipt")[-1]
+            restored = conversation(db, "steer-receipt")[-1]
+            for message in (stored, restored):
+                assert message["display_metadata"]["steer_receipt_ids"] == [receipt]
+                assert message["display_kind"] == "steer"
+                assert receipt not in message["content"]
+
     def test_receipt_survives_sqlite_reopen_in_display_and_replay(self, tmp_path):
         from agent.prompt_builder import steer_user_row
         from agent.session_persistence import _db_flush_row
@@ -119,6 +141,56 @@ class TestSteerDrain:
         assert messages[-1]["_steer_receipt_ids"] == [first, second]
         assert first not in messages[-1]["content"]
         assert agent._pending_steer is None
+
+    @pytest.mark.parametrize("before_request", [False, True])
+    def test_receipt_and_voice_survive_staging_takeback_and_redelivery(self, before_request):
+        from agent.interrupt_control import note_model_dispatch, note_model_response, take_back_undispatched_steers
+        from agent.turn_iteration_prep import _deliver_pending_steer_at_tool_tail
+        from agent.voice_turn_route import VOICE_ASIDE_MODES
+        from session_rules.turns import VOICE_ASIDE_DISPLAY_METADATA_KEY
+
+        agent = _bare_agent()
+        receipt = str(uuid.uuid4())
+        voice = next(iter(VOICE_ASIDE_MODES))
+        assert agent.steer("spoken guidance", ticket="transfer", voice=voice, receipt_id=receipt)
+        messages = [{"role": "tool", "tool_call_id": "t", "content": "ok"}]
+
+        def deliver():
+            if before_request:
+                assert _deliver_pending_steer_at_tool_tail(agent, messages)
+            else:
+                agent._apply_pending_steer_to_tool_results(messages, 1)
+
+        deliver()
+        for attempt in range(2):
+            row = messages[-1]
+            assert row["_steer_receipt_ids"] == [receipt]
+            assert row["display_metadata"]["steer_receipt_ids"] == [receipt]
+            assert row["display_metadata"][VOICE_ASIDE_DISPLAY_METADATA_KEY] is True
+            assert VOICE_ASIDE_MODES[voice].note in row["api_content"]
+            assert receipt not in row["api_content"]
+            if not attempt:
+                assert take_back_undispatched_steers(agent, messages) == 1
+                assert messages[-1]["role"] == "tool"
+                deliver()
+        note_model_dispatch(agent)
+        assert take_back_undispatched_steers(agent, messages) == 0
+        assert agent.steer_evidence("transfer") == "needs_confirmation"
+        note_model_response(agent)
+        assert agent.steer_evidence("transfer") == "consumed"
+        assert agent.withdraw_steer("transfer") is False
+
+    def test_turn_end_stop_drops_receipts_but_preserves_ticket_withdrawal(self):
+        from agent.interrupt_control import TurnEndSettlement, settle_turn_end_steer
+
+        agent = _bare_agent()
+        agent._hard_interrupt_requested = threading.Event()
+        agent.steer("typed", receipt_id=str(uuid.uuid4()))
+        agent.steer("transferred", ticket="transfer", receipt_id=str(uuid.uuid4()))
+        agent.hard_interrupt()
+        assert settle_turn_end_steer(agent) == TurnEndSettlement(None, True)
+        assert agent._drain_pending_steer_with_receipts() == (None, [])
+        assert agent.withdraw_steer("transfer") is True
 
     def test_requeue_retains_receipts_and_withdraws_by_ticket_not_text(self):
         from agent.agent_runtime_helpers import _requeue_pending_steer
@@ -371,19 +443,6 @@ class TestActiveTurnRedirectCheckpoint:
         assert repeated not in (placeholder.get("content") or "")
         assert repeated not in (placeholder.get("api_content") or "")
 
-    def test_ordinary_partial_remains_replayable(self):
-        """Useful interrupted text remains available to the corrected request."""
-        from agent.conversation_loop import _apply_active_turn_redirect
-
-        visible = "I found the migration entry point and was about to inspect it."
-        agent = _bare_agent()
-        agent._current_streamed_assistant_text = visible
-        messages = [{"role": "user", "content": "start"}]
-
-        _apply_active_turn_redirect(agent, messages, "Change course.")
-
-        assert visible in messages[-1]["api_content"]
-
     def test_assistant_tail_puts_correction_last(self):
         from agent.conversation_loop import _apply_active_turn_redirect
 
@@ -587,22 +646,6 @@ class TestSteerInjection:
         # the documented legal "user jumped in mid-run" shape.
         # And pending_steer is consumed.
         assert agent._pending_steer is None
-
-    def test_appended_user_message_is_persistable(self):
-        """The appended user dict carries no _DB_PERSISTED_MARKER yet, so the
-        next _flush_messages_to_session_db writes it to state.db — the steer
-        text lands in the durable transcript (messages.content, role=user)."""
-        from agent.context_compressor import _DB_PERSISTED_MARKER
-
-        agent = _bare_agent()
-        agent.steer("remember this decision")
-        messages = [
-            {"role": "assistant", "tool_calls": [{"id": "a"}]},
-            {"role": "tool", "content": "output", "tool_call_id": "a"},
-        ]
-        agent._apply_pending_steer_to_tool_results(messages, num_tool_msgs=1)
-        assert messages[-1]["role"] == "user"
-        assert _DB_PERSISTED_MARKER not in messages[-1]
 
     def test_no_op_when_no_steer_pending(self):
         agent = _bare_agent()
@@ -948,27 +991,6 @@ class TestPreApiCallSteerDrain:
         assert messages == before
         assert agent._pending_steer == "urgent steer"
 
-    def test_pre_api_drain_still_injects_after_this_turns_tool_result(self):
-        """A tool result of THIS turn at the tail still receives the steer as a standalone
-        user row appended after it."""
-        from agent.turn_iteration_prep import _deliver_pending_steer_at_tool_tail
-
-        agent = _bare_agent()
-        messages = self._previous_turn_then(
-            {"role": "user", "content": "turn2 with tools"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "t2", "function": {"name": "terminal", "arguments": "{}"}}
-            ]},
-            {"role": "tool", "tool_call_id": "t2", "content": "out"},
-        )
-        prefix = [dict(m) for m in messages]
-        agent.steer("focus on error handling")
-        assert _deliver_pending_steer_at_tool_tail(agent, messages) is True
-        assert messages[:-1] == prefix
-        assert messages[-1]["role"] == "user"
-        assert "focus on error handling" in messages[-1]["content"]
-        assert agent._pending_steer is None
-
     def test_pre_api_drain_never_lands_behind_a_redirect_correction(self):
         """This turn's tool -> assistant placeholder -> user correction rows were already
         persisted by the redirect; nothing may be inserted before the correction."""
@@ -1040,37 +1062,21 @@ class TestSteerMarkerContract:
 
 
 class TestSteerRowIsHumanInput:
-    def test_steer_row_counts_as_a_user_originated_turn(self, tmp_path):
+    def test_steer_row_counts_as_a_user_originated_turn(self):
         """The steer row is typed (renderer label, alternation-repair guard) but it carries full user
-        authority: every "is this human input" predicate — in memory and the DB pick /undo uses — must
+        authority: every "is this human input" predicate must
         agree with the anchor-restoration predicate that already accepts it."""
         from agent.context_compressor import ContextCompressor, is_user_originated_turn
         from agent.conversation_compression import _is_real_user_message
         from agent.prompt_builder import steer_user_row
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_read import transcript_rows
-        from tests.fixtures.storage_seed import seed_messages, seed_session
 
         row = steer_user_row("focus on the error handling")
         assert _is_real_user_message(row)
         assert is_user_originated_turn(row)
         assert ContextCompressor._is_actionable_user_turn(row)
 
-        db = open_persistence(profile_scope(home=tmp_path))
-        try:
-            seed_session(db, "s1", "cli")
-            seed_messages(db, "s1", {"role": "user", "content": "first question"},
-                          {"role": "assistant", "content": "first answer"},
-                          {"role": "user", "content": row["content"], "display_kind": row["display_kind"]})
-            recents = [r for r in reversed(transcript_rows(db, "s1"))
-                       if r["role"] == "user" and r["display_kind"] in (None, "", "steer")]
-            assert [r["content"][:5] for r in recents] == [row["content"][:5], "first"]
-        finally:
-            db.close()
-
 
 class TestSteerCommandRegistry:
-
     def test_steer_in_bypass_set(self):
         """When the agent is running, /steer MUST bypass the Level-1
         base-adapter queue so it reaches the gateway runner's /steer

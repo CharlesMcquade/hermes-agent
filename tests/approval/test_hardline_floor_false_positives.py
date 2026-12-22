@@ -7,10 +7,19 @@ bodies copied by cat / tee.
 import pytest
 
 from approval.detection.patterns import detect_hardline_command
+from approval.detection.wrappers import literal_heredoc_bodies
 
 _Q = '"'
 
 _BLOCKED = [
+    # Only the listed command is data. A separate command still runs.
+    "sudo -l /usr/bin/systemctl reboot; sudo -n /usr/bin/systemctl poweroff",
+    "sudo -l reboot\nreboot",
+    "sudo -n -- /usr/bin/systemctl reboot",
+    "sudo -ul /usr/bin/systemctl reboot",  # l is the user, not a mode
+    "sudo -p -l reboot",  # -l is the prompt
+    "sudo -l echo $(reboot)",
+    "sudo -k /sbin/poweroff",
     # A carrier inside a double-quoted substitution: its argv ends at the `)` (#58642 review).
     "echo " + _Q + "$(su -c 'reboot')" + _Q,
     "x=" + _Q + "$(runuser -u a -c 'reboot') tail" + _Q,
@@ -60,6 +69,14 @@ _BLOCKED = [
 ]
 
 _ALLOWED = [
+    "sudo -n -l /usr/bin/systemctl reboot",
+    "hostname; sudo -n -l /usr/bin/systemctl reboot; date",
+    "sudo --non-interactive --list /sbin/init 6",
+    "sudo --list /sbin/poweroff",
+    "sudo -ll shutdown",
+    "sudo -nl halt",
+    "sudo -ln reboot",
+    "sudo -l -- /sbin/telinit 0",
     # sudo -l lists what the carrier would run; nothing runs.
     "sudo -l su -c reboot",
     "sudo -ll su -c reboot",
@@ -77,9 +94,6 @@ _ALLOWED = [
     "rm -rf '/etc;old'",
     "rm -rf " + _Q + "/etc|x" + _Q,
     # Literal heredoc text written by cat / tee.
-    "cat <<'EOF'\ntrue; " + _Q + "reboot" + _Q + "\nEOF",
-    "cat <<'EOF' > notes.md\ntrue; " + _Q + "reboot" + _Q + "\nEOF",
-    "tee docs.md <<" + _Q + "EOF" + _Q + "\nls; " + _Q + "shutdown" + _Q + " -h now\nEOF",
     # ...including wrapper and carrier lines in that text.
     "cat <<'EOF'\nnice reboot\nEOF",
     "cat <<'EOF'\nsu -c reboot\nEOF",
@@ -92,6 +106,24 @@ _ALLOWED = [
     "su -c " + _Q + "cat <<'EOF'\nnice reboot\nEOF" + _Q,
 ]
 
+# Fork overlay: approval/detection/patterns.py keeps a conservative raw-heredoc-body
+# floor (_hardline_fallback) whenever ordinary variants find no other hardline. The
+# fork's pre-merge detector blocked quoted power words in literal cat/tee heredoc
+# bodies; upstream treats those bodies as data and allows them. Union keeps the
+# stricter fork floor, so these stay hardline here instead of joining _ALLOWED.
+_FORK_STRICT_HEREDOC_QUOTED = [
+    "cat <<'EOF'\ntrue; " + _Q + "reboot" + _Q + "\nEOF",
+    "cat <<'EOF' > notes.md\ntrue; " + _Q + "reboot" + _Q + "\nEOF",
+    "tee docs.md <<" + _Q + "EOF" + _Q + "\nls; " + _Q + "shutdown" + _Q + " -h now\nEOF",
+    # Plain `<<` keeps leading tabs: a tab-indented delimiter line is body text.
+    "cat <<'EOF'\n\tEOF\nls; " + _Q + "reboot" + _Q + "\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", _FORK_STRICT_HEREDOC_QUOTED)
+def test_fork_strict_heredoc_floor_keeps_quoted_power_words_blocked(command):
+    assert detect_hardline_command(command) == (True, "system shutdown/reboot"), command
+
 
 @pytest.mark.parametrize("command", _BLOCKED)
 def test_runs_the_verb_is_hardline(command):
@@ -101,3 +133,9 @@ def test_runs_the_verb_is_hardline(command):
 @pytest.mark.parametrize("command", _ALLOWED)
 def test_ordinary_work_is_not_hardline(command):
     assert detect_hardline_command(command) == (False, None), command
+
+
+@pytest.mark.parametrize(("operator", "body"), [("<<", "x\n\tEOF\necho RUN\n"), ("<<-", "x\n")])
+def test_only_dash_heredoc_closes_at_a_tab_indented_delimiter(operator, body):
+    command = f"cat {operator}'EOF'\nx\n\tEOF\necho RUN\nEOF"
+    assert [command[start:end] for start, end in literal_heredoc_bodies(command)] == [body]

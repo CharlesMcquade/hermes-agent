@@ -187,7 +187,8 @@ async def test_persistent_duplicate_and_recovery_keep_only_the_original_session_
         response = await client.post("/webhooks/fixture", data=body, headers=headers)
 
         assert response.status == 200, await response.text()
-        assert (await response.json())["status"] == "duplicate"
+        duplicate = await response.json()
+        assert duplicate["status"] == "duplicate"
         assert authority.persistence.sessions.get(sid).ended_at is None
         assert scheduled == []
         assert len(raw_holder(authority.persistence)._read_all("SELECT * FROM session_admissions")) == 1
@@ -197,7 +198,9 @@ async def test_persistent_duplicate_and_recovery_keep_only_the_original_session_
         assert await recover_webhook_finalizations(authority) == {sid: "unchanged"}
         assert authority.persistence.sessions.get(sid).ended_at is None
 
-        # A changed body with the same provider id is not an exact durable retry.
+        # A changed body with the same provider id is not an exact durable retry. The delivery
+        # identity is derived from the signature-covered body, so it is admitted as its own turn
+        # on the persistent session instead of matching the settled delivery.
         adapter = authority.runner.adapters[next(iter(authority.runner.adapters))]
         adapter._seen_deliveries.clear()
         changed = json.dumps({"text": "changed", "chat_guid": "persistent-chat"}).encode()
@@ -205,7 +208,11 @@ async def test_persistent_duplicate_and_recovery_keep_only_the_original_session_
             b"owned-secret", changed, hashlib.sha256
         ).hexdigest()
         mismatch = await client.post("/webhooks/fixture", data=changed, headers=headers)
-        assert mismatch.status == 503
-        assert scheduled == []
-        assert len(raw_holder(authority.persistence)._read_all("SELECT * FROM session_admissions")) == 1
+        assert mismatch.status == 202, await mismatch.text()
+        accepted = await mismatch.json()
+        assert accepted["status"] == "accepted"
+        assert accepted["delivery_id"] != duplicate["delivery_id"]
+        assert len(scheduled) == 1
+        assert len(raw_holder(authority.persistence)._read_all("SELECT * FROM session_admissions")) == 2
+        assert len(raw_holder(authority.persistence)._read_all("SELECT id FROM sessions WHERE source='webhook'")) == 1
         assert authority.persistence.sessions.get(sid).ended_at is None

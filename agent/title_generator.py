@@ -52,7 +52,6 @@ RuntimeValidator = Callable[[], bool]
 # Text budget handed to the model (Claude Code / OpenClaw converged on 1000).
 MAX_TITLE_INPUT_CHARS = 1000
 _PASTE_PREVIEW_LABEL = "\n\nPasted content:\n"
-_ATTACHMENT_REF_RE = re.compile(r"@(?:file|folder):\S+")
 # Footers the @-reference expander appends below the typed text (agent/context_references.py).
 _CONTEXT_FOOTER_RE = re.compile(r"\n+--- (?:Context Warnings|Attached Context) ---\n.*", re.DOTALL)
 # Cap on the instant derived title; a raw fragment reads worse the longer it runs.
@@ -79,8 +78,10 @@ _CJK_RANGES = (
     ("\u3400", "\u4dbf"),
     ("\u4e00", "\u9fff"),
     ("\uac00", "\ud7af"),
+    # Twelve unified ideographs in the compatibility block survive NFC unchanged.
+    ("\ufa0e", "\ufa29"),
     ("\uff01", "\uff9f"),
-    ("\U00020000", "\U0003134f"),
+    ("\U00020000", "\U00033479"),  # Through Extension J (Unicode 17.0).
 )
 # Sentence punctuation after NFKC (fullwidth ！？，． fold to ASCII): the ideographic full stop, and ASCII
 # ! ? , or a full stop that ends a sentence (followed by space or the end, so "Node.js" is not one).
@@ -431,7 +432,7 @@ def build_title_input(user_message: str, title_preview: str | None = None) -> st
     then spend the remaining title budget on the beginning of the pasted topic.
     """
     message = _summarize_user_message(user_message)
-    preview = title_preview.strip() if isinstance(title_preview, str) else ""
+    preview = _summarize_user_message(title_preview) if isinstance(title_preview, str) else ""
     if not preview:
         return message[:MAX_TITLE_INPUT_CHARS]
     # The titler sees the message AFTER @-reference expansion, so the generated ref drags a
@@ -439,7 +440,7 @@ def build_title_input(user_message: str, title_preview: str | None = None) -> st
     message = _CONTEXT_FOOTER_RE.sub("", message).strip()
     # A paste-only opener is just the generated `@file:` ref: the preview IS the topic, so it
     # leads (derive_title takes the first line, and a file path is not a title).
-    if not _ATTACHMENT_REF_RE.sub("", message).strip():
+    if _attachment_only_opener(message):
         return preview[:MAX_TITLE_INPUT_CHARS]
     message_budget = min(len(message), MAX_TITLE_INPUT_CHARS // 2)
     preview_budget = MAX_TITLE_INPUT_CHARS - message_budget - len(_PASTE_PREVIEW_LABEL)
@@ -448,7 +449,7 @@ def build_title_input(user_message: str, title_preview: str | None = None) -> st
     return message[:message_budget] + _PASTE_PREVIEW_LABEL + preview[:preview_budget]
 
 
-def is_titleable_user_message(user_message: str) -> bool:
+def is_titleable_user_message(user_message: str, title_preview: str | None = None) -> bool:
     """False for machine-authored openers and turns that reduce to nothing once scaffolding is stripped."""
     if not isinstance(user_message, str):
         return False
@@ -460,21 +461,18 @@ def is_titleable_user_message(user_message: str) -> bool:
     text = _summarize_user_message(user_message)
     if not text or text.lstrip().startswith(_MACHINE_PREFIXES):
         return False
-    # An attachment-only opener (manual attach, no paste preview) is a
-    # file drop, not a request: deriving its "title" from the message
-    # names the session after the truncated file path (#92068).
-    return not _attachment_only_opener(text)
+    # An attachment-only opener needs a real paste preview, not another
+    # reference or a machine-authored row. A preview never rescues machinery.
+    return not _attachment_only_opener(text) or (
+        isinstance(title_preview, str) and is_titleable_user_message(title_preview)
+    )
 
 
 def derive_title(user_message: str, title_preview: str | None = None) -> Optional[str]:
     """Instant title: first meaningful line trimmed to a word boundary. No model, never fails."""
-    # Without a paste preview, refuse openers that reduce to scaffolding: an
-    # attachment-only file drop would be named after its truncated path (#92068),
-    # and machine-authored rows (delegation wake reports, background-process
-    # notices) would name the session after the machinery. Callers guard today,
-    # but the invariant belongs at the boundary. With a preview the preview IS
-    # the topic, so it leads instead.
-    if not title_preview and not is_titleable_user_message(user_message):
+    # Direct callers share admission with the scheduler: a real paste preview
+    # can supply an attachment's topic, but never override machine-row guards.
+    if not is_titleable_user_message(user_message, title_preview):
         return None
     line = " ".join(_first_line(build_title_input(user_message, title_preview)).split())
     if len(line) > MAX_DERIVED_TITLE_CHARS:
@@ -738,18 +736,12 @@ def generate_title(
     if not _auto_title_enabled():
         logger.debug("Auto-title skipped: auxiliary.title_generation.enabled=false")
         return None
-    user_snippet = build_title_input(user_message, title_preview)
-    if not user_snippet.strip() or (
-        # An attachment-only opener (manual attach, no paste preview) reaches
-        # here via auto_title_session, which lacks the instant-title guard:
-        # refuse it rather than titling the session after the file path (#92068).
-        not title_preview and _attachment_only_opener(user_snippet)
-    ):
+    # Direct/background callers need the same projected machine-row checks and
+    # paste-preview admission as the instant title path.
+    if not is_titleable_user_message(user_message, title_preview):
         return None
-    if not is_titleable_user_message(user_message):
-        # Machine-authored rows (delegation wake reports, background-process
-        # notices, compaction handoffs) reach the shared WebUI route too; the
-        # turn-level guard does not cover direct callers.
+    user_snippet = build_title_input(user_message, title_preview)
+    if not user_snippet.strip():
         return None
     prompt = title_prompt(_title_language())
     messages = [{"role": "system", "content": prompt}, {"role": "user", "content": user_snippet}]
@@ -849,9 +841,6 @@ def _persist_session_title(session_db, session_id, title, *, source, dedupe=True
                 return candidate
             logger.debug("Skipping %s title: a higher-authority title already holds session %s", source, session_id)
             return None
-        legacy_fn = getattr(session_db, "set_auto_title_if_empty", None)  # older store without provenance
-        if legacy_fn is not None:
-            return candidate if legacy_fn(session_id, candidate) else None
         if session_db.set_session_title(session_id, candidate) is False:
             raise RuntimeError(f"session {session_id} not found when storing title")
         return candidate
@@ -892,7 +881,7 @@ def apply_instant_title(
     if not session_db or not session_id:
         return None
     try:
-        title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message) else None
+        title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message, title_preview) else None
         persisted = _persist_session_title(
             session_db, session_id, title, source="derived", dedupe=False, persistence=persistence,
         ) if title else None
@@ -973,7 +962,9 @@ def _is_real_user_turn(message: Any) -> bool:
     if not isinstance(message, dict) or message.get("role") != "user":
         return False
     content = message.get("content")
-    return is_titleable_user_message(content if isinstance(content, str) else flatten_message_text(content))
+    metadata = message.get("display_metadata")
+    preview = metadata.get("title_preview") if isinstance(metadata, dict) else None
+    return is_titleable_user_message(content if isinstance(content, str) else flatten_message_text(content), preview)
 
 
 def _session_is_untitled(session_db, session_id: str, *, persistence=None) -> bool:
@@ -1049,7 +1040,7 @@ def maybe_auto_title(
             if persisted:
                 _notify_title(title_callback, persisted, "llm", "Kanban task title")
         return None
-    if not is_titleable_user_message(user_message):
+    if not is_titleable_user_message(user_message, title_preview):
         return None
     if not _auto_title_enabled():  # config read after the cheap guards so the file isn't touched every turn
         logger.debug("Auto-title skipped: auxiliary.title_generation.enabled=false")

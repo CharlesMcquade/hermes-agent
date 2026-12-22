@@ -1,11 +1,9 @@
-"""The SQLite delegation-ledger verbs against agent/subagents/background.py, and their transaction shape.
+"""Delegation wrapper/ledger parity, quiet-result retention and transaction shape.
 
-Each parity case writes the ledger rows into a schema-built ``state.db``, keeps a copy, runs the legacy function with
-``HERMES_HOME`` at the profile home (the ledger resolves its file there), restores the copy and runs the backend verb
-(composed with the owner probe and the redaction the legacy function ran, which stay with the caller), then compares
-the outcomes and the ``async_delegations`` rows. The shape cases prove the sweeps take owners as data, touch only rows
-unchanged since the caller's read, open no connection and probe no process inside the transaction, and reach the
-writer with the ledger's 10 s patience.
+The retained fork cases compare background wrappers against current ledger verbs on
+identical SQLite snapshots. Sweeps take owners as data, touch only unchanged rows,
+open no connection or process probe inside the transaction, and wait 10 s for the writer.
+The ordinary backend-independent contracts live in ``tests/contracts/authority``.
 """
 
 from __future__ import annotations
@@ -23,7 +21,9 @@ import agent.subagents.background as ad
 import agent.subagents.recovery_hints as hints
 from gateway.status import get_process_start_time
 from persistence import PersistenceError
-from persistence.authority.coordination import DELEGATION_CLAIM_STALE_SECONDS, DelegationRecovery, OwnerStamp, RecordedOwner
+from persistence.authority.coordination import (
+    DELEGATION_CLAIM_STALE_SECONDS, DelegationRecovery, OwnerStamp, RecordedOwner,
+)
 from persistence.sqlite._holder import StoreHolder
 from tests.contracts.authority.test_coordination import dead_pid
 from tests.persistence_sqlite.authority.conftest import NOW
@@ -33,7 +33,7 @@ from agent.subagents.redaction import redact_child_result, redact_completion_eve
 pytestmark = pytest.mark.usefixtures("clock")
 
 DAY = 86400.0
-TABLES = ("async_delegations",)
+TABLES = ("async_delegations", "async_delegation_triage")
 LIVE_PID = os.getpid()
 LIVE_STARTED = get_process_start_time(LIVE_PID)
 DEAD_PID = dead_pid()
@@ -157,9 +157,12 @@ def test_dispatch_then_prune(backend, scope_a, monkeypatch):
            for i in range(60)]
     task = {k: record[k] for k in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch",
                                    "task_indexes", "task_transcripts", "scope_id", "user_id", "user_name") if k in record}
-    task["owner_cwd"] = os.getcwd()
 
     def verb(c):
+        # Upstream mints this receipt during dispatch; compare the exact stored token,
+        # not two independently generated registration identities.
+        task["registration_id"] = record["_registration_id"]
+        task["owner_cwd"] = os.getcwd()
         c.record_delegation_dispatch(
             delegation_id="d-new", origin_session="agent:main:cli", origin_ui_session_id="ui-9", parent_session_id="p-9",
             dispatched_at=NOW - 1, owner=OwnerStamp(pid=LIVE_PID, started_at=LIVE_STARTED), task=task,
@@ -176,7 +179,7 @@ def test_completion(backend, scope_a, monkeypatch, delegation_id):
     result = {"status": "error", "summary": "Bearer abcdefghijklmnopqrstuvwxyz0123", "error": "boom"}
 
     def verb(c):
-        c.record_delegation_completion(delegation_id=delegation_id, state=event.get("status", "completed"),
+        return c.record_delegation_completion(delegation_id=delegation_id, state=event.get("status", "completed"),
                                        completed_at=event.get("completed_at", NOW), event=redact_completion_event(event),
                                        result=redact_child_result(result))
     before, after = run_ledger_both(backend, scope_a, monkeypatch, [row("d-1", state="running", event_json=None)],
@@ -431,6 +434,88 @@ def test_get_delegation(backend, scope_a, monkeypatch, delegation_id):
     assert_same(before, after, project)
 
 
+@pytest.mark.parametrize("triage_state,decision,parent,exempt", [
+    ("pending", None, "parent-1", True),
+    ("claimed", None, "parent-1", True),
+    ("settled", "wake", "parent-1", True),
+    ("settled", "suppress", "parent-1", False),
+    ("pending", None, "another-parent", False),
+])
+def test_admission_cap_exempts_only_parent_enrolled_unresolved_triage(
+        backend, scope_a, monkeypatch, triage_state, decision, parent, exempt):
+    from persistence import AuthorityRefusal
+    from persistence.authority import coordination as spec
+
+    monkeypatch.setattr(spec, "DELEGATION_MAX_DURABLE_PENDING", 1)
+    path = store_for(scope_a)
+    seed_rows(path, [row("quiet")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("""INSERT INTO async_delegation_triage
+            (delegation_id, parent_session_id, finalized_at, triage_state, decision)
+            VALUES ('quiet', ?, ?, ?, ?)""", (parent, NOW, triage_state, decision))
+    coord = backend.open(scope_a).coordination
+
+    def dispatch(ident):
+        coord.record_delegation_dispatch(
+            delegation_id=ident, origin_session="route", origin_ui_session_id="ui",
+            parent_session_id="parent-1", dispatched_at=NOW,
+            owner=OwnerStamp(pid=LIVE_PID, started_at=LIVE_STARTED), task={})
+
+    if exempt:
+        dispatch("new")
+        assert coord.get_delegation(delegation_id="new").state == "running"
+    else:
+        with pytest.raises(AuthorityRefusal, match="delegation_capacity"):
+            dispatch("new")
+        assert coord.get_delegation(delegation_id="new") is None
+    # A running ordinary promise still consumes the last slot, even with exempt quiet work.
+    with pytest.raises(AuthorityRefusal, match="delegation_capacity"):
+        dispatch("overflow")
+    assert coord.get_delegation(delegation_id="quiet").delivery_state.value == "pending"
+
+
+def test_prune_keeps_promises_and_inspectable_outcomes_but_removes_acknowledged_triage(
+        backend, scope_a, monkeypatch):
+    from persistence.sqlite.authority import coordination as implementation
+
+    monkeypatch.setattr(implementation, "DELEGATION_MAX_RETAINED_TERMINAL", 0)
+    path = store_for(scope_a)
+    expected = {"ordinary": "pending", "quiet": "pending", "dropped": "dropped", "suppressed": "suppressed"}
+    seed_rows(path, [row(ident, delivery_state=state, updated_at=NOW - 9 * DAY)
+                     for ident, state in {**expected, "ack": "delivered"}.items()])
+    with sqlite3.connect(path) as conn:
+        conn.executemany("""INSERT INTO async_delegation_triage
+            (delegation_id, parent_session_id, finalized_at) VALUES (?, 'parent-1', ?)""",
+            [(ident, NOW) for ident in ("quiet", "ack", "orphan")])
+    coord = backend.open(scope_a).coordination
+    coord.prune_delegation_ledger()
+    assert {ident: coord.get_delegation(delegation_id=ident).delivery_state.value for ident in expected} == expected
+    assert coord.get_delegation(delegation_id="ack") is None
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT delegation_id FROM async_delegation_triage ORDER BY delegation_id").fetchall() == [("quiet",)]
+
+
+@pytest.mark.parametrize("state,promised", [("claimed", False), ("resumable", True), ("expired", True)])
+@pytest.mark.parametrize("age", [0, 9 * DAY])
+def test_prune_preserves_child_report_route_and_its_triage(backend, scope_a, monkeypatch, state, promised, age):
+    from persistence.sqlite.authority import coordination as implementation
+
+    monkeypatch.setattr(implementation, "DELEGATION_MAX_RETAINED_TERMINAL", 0)
+    path = store_for(scope_a)
+    seed_rows(path, [row("route", delivery_state="delivered", updated_at=NOW - age)])
+    with sqlite3.connect(path) as conn:
+        conn.execute("""INSERT INTO async_delegation_triage
+            (delegation_id, parent_session_id, finalized_at) VALUES ('route', 'parent-1', ?)""", (NOW,))
+        conn.execute("""INSERT INTO resumable_subagents
+            (subagent_id, state, record_json, created_at, updated_at) VALUES ('child', ?, ?, ?, ?)""",
+            (state, json.dumps({"unit_id": "route", "auto_promised": promised}), NOW, NOW))
+    coord = backend.open(scope_a).coordination
+    coord.prune_delegation_ledger()
+    assert coord.get_delegation(delegation_id="route").delivery_state.value == "delivered"
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT delegation_id FROM async_delegation_triage").fetchall() == [("route",)]
+
+
 # ── transaction shape ─────────────────────────────────────────────────────────
 
 class _Forbidden:
@@ -463,8 +548,9 @@ def test_orphan_sweep_takes_owners_as_data_and_skips_rows_changed_since_the_read
     dead = frozenset(o for o in coord.list_orphan_completion_owners(now=NOW) if o.pid == DEAD_PID)
     assert dead == {RecordedOwner(pid=DEAD_PID, started_at=11)}
     assert coord.claim_delivery(delegation_id="b", claim_id="consumer") is True  # claimed after the owner read
-    coord.record_delegation_dispatch(delegation_id="c", origin_session="k", origin_ui_session_id="", parent_session_id=None,
-                                     dispatched_at=NOW, owner=OwnerStamp(pid=LIVE_PID, started_at=1), task={})
+    with sqlite3.connect(store_for(scope_a)) as conn:
+        conn.execute("UPDATE async_delegations SET owner_pid=?, owner_started_at=? WHERE delegation_id='c'",
+                     (LIVE_PID, LIVE_STARTED))
     _forbid_probes_and_connections(monkeypatch)
     offered = coord.sweep_orphaned_completions(now=NOW, dead_owners=dead)
     monkeypatch.undo()
@@ -506,7 +592,7 @@ LEDGER_WRITES: dict[str, Callable[[Any], Any]] = {
     "drop_delivery": lambda c: c.drop_delivery(delegation_id="a", claim_id="x"),
     "complete_delivery": lambda c: c.complete_delivery(delegation_id="a", claim_id="x"),
     "reopen_admitted_completion": lambda c: c.reopen_admitted_completion(delegation_id="a"),
-    "delete_unscheduled_delegation": lambda c: c.delete_unscheduled_delegation(delegation_id="a"),
+    "delete_unscheduled_delegation": lambda c: c.delete_unscheduled_delegation(delegation_id="a", registration_id="r"),
 }
 LEDGER_READS: dict[str, Callable[[Any], Any]] = {
     "get_delegation": lambda c: c.get_delegation(delegation_id="a"),

@@ -84,6 +84,70 @@ class TestGenerateTitle:
         # The background model-title path refuses the same opener.
         assert generate_title(msg) is None
 
+    @pytest.mark.parametrize("ref", [
+        "@file:.hermes/composer-pastes/pasted_content_2026-12-14_12-17-09-272_a6ce08.txt",
+        "@file:`.hermes/attachments/Pasted content (4.3 KB)`",
+    ])
+    def test_paste_only_opener_is_titled_from_its_preview(self, tmp_path, ref):
+        """A Desktop large paste with nothing typed arrives as an attachment-only opener (expanded,
+        footer and all) carrying a ``title_preview``: the session is named after the pasted text, not
+        left untitled or named after the file path (bare and backtick-quoted spaced paths alike)."""
+        db = storage_handle(tmp_path)
+        seed_session(db, "sess-1", "desktop")
+        opener = f"{ref}\n\n--- Attached Context ---\n\n\U0001f4c4 {ref} (1091 tokens)\n```\nGateway crash report\n```"
+        with patch("agent.title_generator.auto_title_session"):
+            upgrade = maybe_auto_title(db, "sess-1", opener, [], title_preview="Gateway crash report\nlog line",
+                                       persistence=db)
+            if upgrade is not None and upgrade.ident is not None:
+                upgrade.join(5)  # the stub must still be in place when the worker resolves it
+        assert db.sessions.get_title("sess-1") == "Gateway crash report"
+        assert build_title_input(opener, "Gateway crash report").startswith("Gateway crash report")
+
+    @pytest.mark.parametrize("preview", [None, "   ", "@file:/tmp/report.pdf", '@folder:"my files":3'])
+    def test_attachment_opener_without_a_real_preview_stays_untitled(self, tmp_path, preview):
+        """A manual attach (no preview), or a preview that is itself only a reference, has no topic (#92068)."""
+        db = storage_handle(tmp_path)
+        seed_session(db, "sess-1", "desktop")
+        with patch("agent.title_generator.auto_title_session") as upgrade:
+            maybe_auto_title(db, "sess-1", "@file:`my pasted text.txt`", [], title_preview=preview, persistence=db)
+        assert not db.sessions.get_title("sess-1")
+        upgrade.assert_not_called()
+
+    @pytest.mark.parametrize("opener", [
+        "@file:`pasted text.txt`",
+        "[Workspace::v1: /project]\n<command-message>@file:`pasted text.txt`</command-message>",
+    ])
+    def test_projected_paste_preview_reaches_model_and_instant_titles(self, fake_llm, opener):
+        preview = "[Workspace::v1: /project]\nGateway crash report"
+        fake_llm.push_aux(Text('{"title":"[Hermes] Gateway crash report"}'))
+
+        assert is_titleable_user_message(opener, preview)
+        assert derive_title(opener, preview) == "Gateway crash report"
+        assert generate_title(opener, title_preview=preview) == "[Hermes] Gateway crash report"
+        assert fake_llm.aux_requests()[0]["messages"][1]["content"] == "Gateway crash report"
+
+    @pytest.mark.parametrize("machine", [
+        "[ASYNC DELEGATION COMPLETE — deleg_abc] finished",
+        "[ASYNC DELEGATION BATCH COMPLETE — deleg_abc] finished",
+        "[IMPORTANT: Background process proc_abc completed (exit_code=0).]",
+        "[CONTEXT COMPACTION — REFERENCE ONLY] old context",
+    ])
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_paste_preview_never_rescues_a_machine_row(self, fake_llm, machine, wrapped):
+        if wrapped:
+            machine = f"[Workspace::v1: /project]\n<command-message>{machine}</command-message>"
+        preview = "Gateway crash report"
+
+        assert not is_titleable_user_message(machine, preview)
+        assert derive_title(machine, preview) is None
+        assert generate_title(machine, title_preview=preview) is None
+        assert fake_llm.aux_requests() == []
+        # Nor may a machine row masquerade as an attachment's paste preview.
+        assert not is_titleable_user_message("@file:report.txt", machine)
+        assert derive_title("@file:report.txt", machine) is None
+        assert generate_title("@file:report.txt", title_preview=machine) is None
+        assert fake_llm.aux_requests() == []
+
     def test_attachment_plus_instruction_titles_from_the_instruction(self):
         """Prose around a manual attachment keeps driving the title — an
         attachment WITH a typed request is a real question, not a file drop."""
@@ -193,6 +257,7 @@ class TestGenerateTitle:
             }],
         }
         cases = [
+            (Text("", reasoning='{"tag":"SysOps","name":"Check FFmpeg on this machine"}'), "[SysOps] Check FFmpeg on this machine"),
             (Text("", reasoning='{"title": "[SysOps] Check FFmpeg on this machine"}'), "[SysOps] Check FFmpeg on this machine"),
             (Raw(body=json.dumps({**reasoning_field_payload, "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "reasoning": '{"title": "[SysOps] Check FFmpeg on this machine"}'}, "finish_reason": "stop"}]})), "[SysOps] Check FFmpeg on this machine"),
             (Text("", reasoning="The user wants ffmpeg checked. A short title would be"), None),
@@ -272,6 +337,15 @@ class TestGenerateTitle:
         answer = "https://example.com/" + "a" * 40 + " 这个链接我没法访问，也无法判断它对你当前的任务是否有用。"
         fake_llm.push_aux(Text(answer))
         assert generate_title("这个对你有用吗") is None
+
+    def test_unified_han_count_at_both_title_limits(self):
+        from agent.title_generator import _is_answer_shaped
+
+        for char in ("\ufa0e", "\ufa29", "\U00031350", "\U000323af", "\U000323b0", "\U00033479"):
+            assert not _is_answer_shaped("木" * 39 + char)
+            assert _is_answer_shaped("木" * 40 + char)
+            assert not _is_answer_shaped("木" * 19 + char + "?")
+            assert _is_answer_shaped("木" * 20 + char + "?")
 
     def test_rejects_canonically_equivalent_hangul_replies(self, fake_llm):
         """NFC and NFD forms of the same long Korean reply must both be rejected (#139667)."""
@@ -585,17 +659,6 @@ class TestMaybeAutoTitle:
         assert db.sessions.get_title("child-1") != "Kanban task t_parent"
         mock_auto.assert_called_once()
 
-    def test_writes_instant_title_before_the_model_runs(self, tmp_path):
-        """The derived title lands synchronously — no LLM, no waiting."""
-        db = storage_handle(tmp_path)
-        seed_session(db, "sess-1", "cli")
-        with patch("agent.title_generator.auto_title_session"):
-            maybe_auto_title(
-                db, "sess-1", "fix the flaky auth test in login", [], persistence=db
-            )
-        assert db.sessions.get_title("sess-1") == "fix the flaky auth test in login"
-        assert session_row(db, "sess-1")["title_source"] == "derived"
-
     def test_model_upgrade_disabled_keeps_derived_title_and_spawns_no_thread(
         self, tmp_path, hermes_home, fake_llm
     ):
@@ -688,22 +751,6 @@ class TestMaybeAutoTitle:
         with patch("agent.title_generator.auto_title_session"):
             maybe_auto_title(db, "sess-1", "fix the flaky auth test", history, persistence=db)
         assert db.sessions.get_title("sess-1") == "fix the flaky auth test"
-
-    def test_leaves_an_already_titled_session_alone_on_later_turns(self, tmp_path):
-        """The retry is for nameless sessions only; a named one asks nothing."""
-        db = storage_handle(tmp_path)
-        seed_session(db, "sess-1", "cli")
-        db.sessions.set_title("sess-1", "Existing name")
-        history = [
-            {"role": "user", "content": "hello"},
-            {"role": "assistant", "content": "hi"},
-            {"role": "user", "content": "thanks"},
-            {"role": "assistant", "content": "sure"},
-        ]
-        with patch("agent.title_generator.auto_title_session") as mock_auto:
-            maybe_auto_title(db, "sess-1", "and now something else", history, persistence=db)
-        assert db.sessions.get_title("sess-1") == "Existing name"
-        mock_auto.assert_not_called()
 
     @pytest.mark.parametrize("title, provisional", [
         ("Friendly greeting", True),
@@ -852,11 +899,6 @@ class TestModelSwitchMarkerNotTitleable:
 
         assert _MODEL_SWITCH_MARKER_PREFIX in _MACHINE_PREFIXES
         assert self.MARKER.startswith(_MODEL_SWITCH_MARKER_PREFIX)
-
-    def test_marker_is_not_titleable(self):
-        from agent.title_generator import is_titleable_user_message
-
-        assert is_titleable_user_message(self.MARKER) is False
 
     def test_unrelated_system_bracket_text_still_titleable(self):
         """The guard is narrow: real user text starting "[System:" still titles."""

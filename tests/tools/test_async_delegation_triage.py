@@ -61,7 +61,9 @@ def test_retry_restart_and_preserve_unresolved(monkeypatch, tmp_path):
     assert ledger.get_durable_delegation("old")["delivery_state"] == "pending"
     assert ledger.claim_completion_delivery("old", "normal")
     assert ledger.release_completion_delivery("old", "normal")
-    monkeypatch.setattr(ledger, "_MAX_RETAINED_COMPLETED", 0)
+    from persistence.sqlite.authority import coordination as coordination_impl
+    # The retention cap lives on the coordination implementation since the persistence refactor.
+    monkeypatch.setattr(coordination_impl, "DELEGATION_MAX_RETAINED_TERMINAL", 0)
     monkeypatch.setattr(ledger, "_MAX_DURABLE_PENDING", 0)
     ledger._prune_durable_records()
     assert ledger.get_durable_delegation("old") is not None
@@ -136,7 +138,8 @@ def test_prune_removes_orphans_and_acknowledged_only(monkeypatch, tmp_path):
         conn.execute("DELETE FROM async_delegations WHERE delegation_id='orphan'")
     with ledger._DB_LOCK:
         ledger._triage_write(_settle)
-    monkeypatch.setattr(ledger, "_MAX_RETAINED_COMPLETED", 0)
+    from persistence.sqlite.authority import coordination as coordination_impl
+    monkeypatch.setattr(coordination_impl, "DELEGATION_MAX_RETAINED_TERMINAL", 0)
     ledger._prune_durable_records()
     def _rows(conn):
         assert [row[0] for row in conn.execute("SELECT delegation_id FROM async_delegation_triage")] == ["pending"]
@@ -205,7 +208,8 @@ def test_terminal_capacity_preserves_quiet_and_suppressed_history(monkeypatch, t
 
     with ledger._DB_LOCK:
         ledger._triage_write(_acknowledge)
-    monkeypatch.setattr(ledger, "_MAX_RETAINED_COMPLETED", 0)
+    from persistence.sqlite.authority import coordination as coordination_impl
+    monkeypatch.setattr(coordination_impl, "DELEGATION_MAX_RETAINED_TERMINAL", 0)
     monkeypatch.setattr(ledger, "_MAX_DURABLE_PENDING", 0)
     ledger._prune_durable_records()
     for ident, expected in (
@@ -215,5 +219,9 @@ def test_terminal_capacity_preserves_quiet_and_suppressed_history(monkeypatch, t
         record = ledger.get_durable_delegation(ident)
         assert record is not None
         assert record["delivery_state"] == expected
-    assert ledger.get_durable_delegation("ordinary") is None
+    # A pending row is an outstanding report promise: the ledger bounds promises at
+    # admission and never deletes them from the terminal history cap.
+    ordinary = ledger.get_durable_delegation("ordinary")
+    assert ordinary is not None
+    assert ordinary["delivery_state"] == "pending"
     assert ledger.get_durable_delegation("delivered") is None

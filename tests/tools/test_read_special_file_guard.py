@@ -12,7 +12,7 @@ import tempfile
 
 import pytest
 
-from tools.file_tools import _special_file_kind, read_file_tool
+from tools.builtin.files.tool import _special_file_kind, read_file_tool
 
 
 class TestSpecialFileKind:
